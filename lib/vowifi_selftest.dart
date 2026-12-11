@@ -101,7 +101,11 @@ Future<void> runVowifiSelfTest(String scenario) async {
     out.writeln('SELFTEST-FAIL $error');
     out.writeln('$stack');
   } finally {
-    await out.flush();
+    // stdout.flush() throws when the sink is already bound to a stream, so it
+    // must never be allowed to skip the exit below.
+    try {
+      await out.flush();
+    } catch (_) {}
     // The Flutter engine keeps the process alive; a self-test has no window to
     // close, so terminate explicitly.
     exit(exitCode);
