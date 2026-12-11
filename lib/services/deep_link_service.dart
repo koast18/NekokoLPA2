@@ -58,19 +58,23 @@ class DeepLinkService {
     checkInitialLink();
 
     // Load persisted pending LPA
-    SharedPreferences.getInstance().then((prefs) {
-      final savedString = prefs.getString(_prefPendingLpa);
-      if (savedString != null && savedString.isNotEmpty) {
-        _log.info('Loaded persisted pending LPA: $savedString');
-        pendingLpa.value = savedString;
-      }
-      final savedSigning = prefs.getString(_prefPendingSigning);
-      if (savedSigning != null && savedSigning.isNotEmpty) {
-        try {
-          pendingSigningUri.value = Uri.parse(savedSigning);
-        } catch (_) {}
-      }
-    });
+    SharedPreferences.getInstance()
+        .then((prefs) {
+          final savedString = prefs.getString(_prefPendingLpa);
+          if (savedString != null && savedString.isNotEmpty) {
+            _log.info('Loaded persisted pending LPA: $savedString');
+            pendingLpa.value = savedString;
+          }
+          final savedSigning = prefs.getString(_prefPendingSigning);
+          if (savedSigning != null && savedSigning.isNotEmpty) {
+            try {
+              pendingSigningUri.value = Uri.parse(savedSigning);
+            } catch (_) {}
+          }
+        })
+        .catchError((Object e) {
+          _log.warning('Could not read persisted deep-link preferences: $e');
+        });
   }
 
   Future<void> checkInitialLink() async {
@@ -169,20 +173,26 @@ class DeepLinkService {
 
   Future<void> setPendingLpa(String code) async {
     pendingLpa.value = code;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_prefPendingLpa, code);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefPendingLpa, code);
+    } catch (_) {}
   }
 
   Future<void> clearPendingLpa() async {
     pendingLpa.value = null;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_prefPendingLpa);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_prefPendingLpa);
+    } catch (_) {}
   }
 
   Future<void> clearPendingSigning() async {
     pendingSigningUri.value = null;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_prefPendingSigning);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_prefPendingSigning);
+    } catch (_) {}
   }
 
   void consumeCode() {

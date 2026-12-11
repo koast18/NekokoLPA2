@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:math';
 import 'package:http/http.dart' as http;
@@ -32,34 +33,64 @@ class GmDatabase {
   }
 
   Future<Database> _initDb() async {
-    final docsDir = await getApplicationDocumentsDirectory();
-    final path = p.join(docsDir.path, 'gm_plugin_v2.db');
-    return await openDatabase(
-      path,
-      version: 3,
-      onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE psk_cache (
-            eid TEXT PRIMARY KEY,
-            psk TEXT,
-            lastUpdated INTEGER
-          )
-        ''');
-      },
-      onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 3) {
-          await db.execute('DROP TABLE IF EXISTS eid_iccid_mapping');
-          await db.execute('DROP TABLE IF EXISTS psk_cache');
-          await db.execute('''
-            CREATE TABLE psk_cache (
-              eid TEXT PRIMARY KEY,
-              psk TEXT,
-              lastUpdated INTEGER
-            )
-          ''');
+    final candidates = <String>[];
+    try {
+      final docsDir = await getApplicationDocumentsDirectory();
+      candidates.add(p.join(docsDir.path, 'gm_plugin_v2.db'));
+    } catch (_) {}
+    if (Platform.isWindows) {
+      final userProfile = Platform.environment['USERPROFILE'];
+      if (userProfile != null && userProfile.isNotEmpty) {
+        candidates.add(
+          p.join(userProfile, 'AppData', 'LocalLow', 'NekokoLPA2', 'gm_plugin_v2.db'),
+        );
+      }
+      candidates.add(
+        p.join(Directory.systemTemp.path, 'NekokoLPA2', 'gm_plugin_v2.db'),
+      );
+      candidates.add(inMemoryDatabasePath);
+    }
+
+    Object? lastError;
+    for (final path in candidates) {
+      try {
+        if (path != inMemoryDatabasePath) {
+          final dir = Directory(p.dirname(path));
+          if (!dir.existsSync()) {
+            dir.createSync(recursive: true);
+          }
         }
-      },
-    );
+        return await openDatabase(
+          path,
+          version: 3,
+          onCreate: (db, version) async {
+            await db.execute('''
+              CREATE TABLE psk_cache (
+                eid TEXT PRIMARY KEY,
+                psk TEXT,
+                lastUpdated INTEGER
+              )
+            ''');
+          },
+          onUpgrade: (db, oldVersion, newVersion) async {
+            if (oldVersion < 3) {
+              await db.execute('DROP TABLE IF EXISTS eid_iccid_mapping');
+              await db.execute('DROP TABLE IF EXISTS psk_cache');
+              await db.execute('''
+                CREATE TABLE psk_cache (
+                  eid TEXT PRIMARY KEY,
+                  psk TEXT,
+                  lastUpdated INTEGER
+                )
+              ''');
+            }
+          },
+        );
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw StateError('Failed to open gm_plugin_v2.db: $lastError');
   }
 
   Future<void> savePsk(String eid, String pskHex) async {

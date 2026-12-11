@@ -100,16 +100,31 @@ void _runMain() async {
     }
   });
   // DB must be ready before AppSettings (which queries DatabaseService).
-  await initDb();
+  try {
+    await initDb();
+  } catch (e) {
+    Logger('main').warning('initDb failed during startup: $e');
+  }
 
   // Run the two heavy async inits in parallel — they are independent.
-  await Future.wait([AppSettings().init(), LocalNotificationService().init()]);
+  await Future.wait([
+    AppSettings().init().catchError((Object e) {
+      Logger('main').warning('AppSettings init failed: $e');
+    }),
+    LocalNotificationService().init().catchError((Object e) {
+      Logger('main').warning('LocalNotificationService init failed: $e');
+    }),
+  ]);
 
   // Plugin availability depends on the resolved build flavor.
   PluginManager();
 
   // Cheap follow-ups — no need to block startup further.
-  DeepLinkService().init();
+  try {
+    DeepLinkService().init();
+  } catch (e) {
+    Logger('main').warning('DeepLinkService init failed: $e');
+  }
   MigrationHelper.performMigration();
 
   runApp(const MyApp());

@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart'
     as fln;
 import 'package:logging/logging.dart';
+import '../vowifi_sms/src/voice_media.dart';
 import '../services/profile_metadata_service.dart';
 import '../services/operator_icon_service.dart';
 import '../utils/profile_tag_utils.dart';
@@ -29,6 +31,7 @@ class LocalNotificationService {
       fln.FlutterLocalNotificationsPlugin();
   final Logger _log = Logger('LocalNotificationService');
   bool _initialized = false;
+  bool _windowsToastUnavailable = false;
   Future<void>? _initialization;
   int _nextSmsNotificationId =
       DateTime.now().millisecondsSinceEpoch & 0x3fffffff;
@@ -72,6 +75,27 @@ class LocalNotificationService {
           guid: '5d6d4a8f-0b1f-4b8b-bd7b-8d7f9c9b5c2a',
         );
 
+    // Pre-check Windows Toast prerequisites in guarded C++ before calling into
+    // flutter_local_notifications_windows: an uncaught winrt::hresult_error
+    // (such as ERROR_ACCESS_DENIED in Low Integrity paths) aborts the process
+    // across the Dart FFI boundary before Dart catch handlers can run.
+    if (!kIsWeb &&
+        Platform.isWindows &&
+        defaultTargetPlatform == TargetPlatform.windows) {
+      final canInit = WinAudioNative.canInitWindowsToast(
+        initializationSettingsWindows.appUserModelId,
+        initializationSettingsWindows.guid,
+      );
+      if (!canInit) {
+        _windowsToastUnavailable = true;
+        _initialized = true;
+        _log.warning(
+          'Windows toast preflight failed (restricted HKCU/Low-MIC/WinRT); OS notifications disabled for this session',
+        );
+        return;
+      }
+    }
+
     // Harmless on Windows/macOS/iOS; useful if Linux desktop is enabled later.
     const fln.LinuxInitializationSettings initializationSettingsLinux =
         fln.LinuxInitializationSettings(defaultActionName: 'Open');
@@ -85,13 +109,25 @@ class LocalNotificationService {
           linux: initializationSettingsLinux,
         );
 
-    await _notificationsPlugin.initialize(
-      settings: initializationSettings,
-      onDidReceiveNotificationResponse: (details) {
-        _log.info('Notification opened');
-        _payloadController.add(details.payload);
-      },
-    );
+    try {
+      await _notificationsPlugin.initialize(
+        settings: initializationSettings,
+        onDidReceiveNotificationResponse: (details) {
+          _log.info('Notification opened');
+          _payloadController.add(details.payload);
+        },
+      );
+    } catch (e) {
+      if (!kIsWeb &&
+          Platform.isWindows &&
+          defaultTargetPlatform == TargetPlatform.windows) {
+        _windowsToastUnavailable = true;
+        _initialized = true;
+        _log.warning('Failed to initialize Windows notifications cleanly: $e');
+        return;
+      }
+      rethrow;
+    }
 
     _initialized = true;
     _log.info('LocalNotificationService initialized');
@@ -127,11 +163,23 @@ class LocalNotificationService {
     if (kIsWeb) return;
     await init();
 
+    final payload = jsonEncode({
+      'type': 'vowifi_sms',
+      'lineKey': lineKey ?? '',
+    });
+
+    final title = sender.trim().isNotEmpty ? sender.trim() : 'SMS';
+
+    if (_windowsToastUnavailable) {
+      _foregroundNotificationController.add(
+        ForegroundNotification(title: title, body: body, payload: payload),
+      );
+      return;
+    }
+
     final id = messageId != null
         ? (0x40000000 | (messageId & 0x3fffffff))
         : (0x40000000 | (_nextSmsNotificationId++ & 0x3fffffff));
-
-    final title = sender.trim().isNotEmpty ? sender.trim() : 'SMS';
 
     final darwinDetails = fln.DarwinNotificationDetails(
       presentAlert: true,
@@ -162,18 +210,17 @@ class LocalNotificationService {
       android: androidDetails,
     );
 
-    final payload = jsonEncode({
-      'type': 'vowifi_sms',
-      'lineKey': lineKey ?? '',
-    });
-
-    await _notificationsPlugin.show(
-      id: id,
-      title: title,
-      body: body,
-      notificationDetails: details,
-      payload: payload,
-    );
+    try {
+      await _notificationsPlugin.show(
+        id: id,
+        title: title,
+        body: body,
+        notificationDetails: details,
+        payload: payload,
+      );
+    } catch (e) {
+      _log.warning('Failed to display OS SMS notification: $e');
+    }
 
     _foregroundNotificationController.add(
       ForegroundNotification(title: title, body: body, payload: payload),
@@ -195,6 +242,7 @@ class LocalNotificationService {
   Future<String?> getLaunchPayload() async {
     if (kIsWeb) return null;
     await init();
+    if (_windowsToastUnavailable) return null;
     final launch = await _notificationsPlugin.getNotificationAppLaunchDetails();
     return launch?.didNotificationLaunchApp == true
         ? launch?.notificationResponse?.payload
@@ -267,6 +315,7 @@ class LocalNotificationService {
   Future<void> scheduleTestReminder() async {
     try {
       if (!_initialized) await init();
+      if (_windowsToastUnavailable) return;
 
       final profiles = await ProfileMetadataService.getInstance().then(
         (s) => s.getAllProfiles(),

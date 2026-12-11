@@ -25,13 +25,23 @@ Future<void> runVowifiSelfTest(String scenario) async {
   final out = stdout;
   // stdout is claimed by the Flutter engine (flush throws), so every line also
   // goes to a file synchronously: a native crash still leaves the last step.
-  final logFile = File(
+  File logFile = File(
     Platform.environment['NLPA2_SELFTEST_LOG'] ??
         '${File(Platform.resolvedExecutable).parent.path}${Platform.pathSeparator}selftest.log',
   );
   try {
     logFile.writeAsStringSync('', flush: true);
-  } catch (_) {}
+  } catch (_) {
+    if (Platform.environment['NLPA2_SELFTEST_LOG'] == null) {
+      final fallback = File(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}nlpa2-selftest.log',
+      );
+      try {
+        fallback.writeAsStringSync('', flush: true);
+        logFile = fallback;
+      } catch (_) {}
+    }
+  }
   void say(String line) {
     try {
       logFile.writeAsStringSync(

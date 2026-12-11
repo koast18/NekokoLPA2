@@ -427,6 +427,10 @@ typedef _NkAudioSetFlagNative = Void Function(Pointer<Void>, Int32);
 typedef _NkAudioSetFlagDart = void Function(Pointer<Void>, int);
 typedef _NkAudioCloseNative = Void Function(Pointer<Void>);
 typedef _NkAudioCloseDart = void Function(Pointer<Void>);
+typedef _NkWinFlagNative = Int32 Function();
+typedef _NkWinFlagDart = int Function();
+typedef _NkToastPreflightNative = Int32 Function(Pointer<Utf8>, Pointer<Utf8>);
+typedef _NkToastPreflightDart = int Function(Pointer<Utf8>, Pointer<Utf8>);
 
 class WinAudioNative {
   WinAudioNative._(DynamicLibrary lib)
@@ -469,7 +473,27 @@ class WinAudioNative {
           ),
       _audioClose = lib.lookupFunction<_NkAudioCloseNative, _NkAudioCloseDart>(
         'nk_win_audio_close',
+      ),
+      _isLowIntegrity = _tryLookupFlag(lib, 'nk_win_is_low_integrity'),
+      _toastPreflight = _tryLookupToastPreflight(lib);
+
+  static _NkWinFlagDart? _tryLookupFlag(DynamicLibrary lib, String name) {
+    try {
+      return lib.lookupFunction<_NkWinFlagNative, _NkWinFlagDart>(name);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _NkToastPreflightDart? _tryLookupToastPreflight(DynamicLibrary lib) {
+    try {
+      return lib.lookupFunction<_NkToastPreflightNative, _NkToastPreflightDart>(
+        'nk_win_toast_preflight',
       );
+    } catch (_) {
+      return null;
+    }
+  }
 
   static WinAudioNative? _cached;
   static bool _attempted = false;
@@ -495,6 +519,36 @@ class WinAudioNative {
     return _cached;
   }
 
+  static bool isWindowsLowIntegrity() {
+    if (!Platform.isWindows) {
+      return false;
+    }
+    final fn = tryLoad()?._isLowIntegrity;
+    if (fn == null) {
+      return false;
+    }
+    return fn() != 0;
+  }
+
+  static bool canInitWindowsToast(String aumid, String guid) {
+    if (!Platform.isWindows) {
+      return true;
+    }
+    final native = tryLoad();
+    final fn = native?._toastPreflight;
+    if (fn == null) {
+      return false;
+    }
+    final pAumid = aumid.toNativeUtf8();
+    final pGuid = guid.toNativeUtf8();
+    try {
+      return fn(pAumid, pGuid) != 0;
+    } finally {
+      calloc.free(pAumid);
+      calloc.free(pGuid);
+    }
+  }
+
   final _NkAmrEncInitDart _amrEncInit;
   final _NkAmrEncExitDart _amrEncExit;
   final _NkAmrEncEncodeDart _amrEncEncode;
@@ -508,6 +562,8 @@ class WinAudioNative {
   final _NkAudioSetFlagDart _audioSetMuted;
   final _NkAudioSetFlagDart _audioSetSpeaker;
   final _NkAudioCloseDart _audioClose;
+  final _NkWinFlagDart? _isLowIntegrity;
+  final _NkToastPreflightDart? _toastPreflight;
 }
 
 class AmrNbNativeCodec {
