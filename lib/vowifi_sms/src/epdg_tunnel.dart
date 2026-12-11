@@ -647,6 +647,11 @@ class VowifiEpdgTunnel {
   }
 
   Future<void> close() async {
+    if (_tcpClientActive && _tcpClientEstablished && !_closed) {
+      try {
+        await closeTcp();
+      } catch (_) {}
+    }
     _closed = true;
     final pending = _tcpSynAckCompleter;
     if (pending != null && !pending.isCompleted) {
@@ -1006,7 +1011,7 @@ class VowifiEpdgTunnel {
     final sport = _imsTcpLocalPort;
     final dport = _imsTcpPeerPort;
     final spiOut = _imsServerSpiOut != 0 ? _imsServerSpiOut : _imsSpiOut;
-    _imsTcpSeqOut += sip.length;
+    _imsTcpSeqOut = (_imsTcpSeqOut + sip.length) & 0xFFFFFFFF;
     final tcp = _buildTcpSegment(
       src: localAddress,
       dst: _pcscfAddress,
@@ -1061,20 +1066,20 @@ class VowifiEpdgTunnel {
         _imsTcpPeerPort = meta.srcPort;
         _imsTcpLocalPort = meta.dstPort;
         _imsTcpSeqOut = _randomU32();
-        _imsTcpAckNext = meta.seq + 1;
+        _imsTcpAckNext = (meta.seq + 1) & 0xFFFFFFFF;
         _imsTcpSynSent = false;
         _imsTcpSynInSeq = meta.seq;
         _imsTcpSynRetries = 0;
       } else if (_imsTcpSynInSeq == 0) {
         _imsTcpSynInSeq = meta.seq;
         _imsTcpSynRetries = 0;
-        final nextAck = meta.seq + 1;
-        if (nextAck > _imsTcpAckNext || _imsTcpAckNext == 0) {
+        final nextAck = (meta.seq + 1) & 0xFFFFFFFF;
+        if ((nextAck - _imsTcpAckNext).toSigned(32) > 0 || _imsTcpAckNext == 0) {
           _imsTcpAckNext = nextAck;
         }
       } else {
-        final nextAck = meta.seq + 1;
-        if (nextAck > _imsTcpAckNext || _imsTcpAckNext == 0) {
+        final nextAck = (meta.seq + 1) & 0xFFFFFFFF;
+        if ((nextAck - _imsTcpAckNext).toSigned(32) > 0 || _imsTcpAckNext == 0) {
           _imsTcpAckNext = nextAck;
         }
         if (meta.seq == _imsTcpSynInSeq && !_imsTcpEstablished) {
@@ -1085,11 +1090,13 @@ class VowifiEpdgTunnel {
         }
       }
       sendFlags = tcpFlagSyn | tcpFlagAck;
-      sendSeq = _imsTcpSynSent ? _imsTcpSeqOut - 1 : _imsTcpSeqOut;
+      sendSeq = _imsTcpSynSent
+          ? (_imsTcpSeqOut - 1) & 0xFFFFFFFF
+          : _imsTcpSeqOut;
       sendAck = _imsTcpAckNext;
       sendOpts = _buildSynAckOptions(meta, _imsTcpSynRetries);
       if (!_imsTcpSynSent) {
-        _imsTcpSeqOut++;
+        _imsTcpSeqOut = (_imsTcpSeqOut + 1) & 0xFFFFFFFF;
         _imsTcpSynSent = true;
       }
       synRetry = _imsTcpSynRetries;
@@ -1100,8 +1107,8 @@ class VowifiEpdgTunnel {
         meta.dstPort == _imsTcpLocalPort) {
       if (meta.ack == _imsTcpSeqOut) {
         _imsTcpEstablished = true;
-        final next = meta.seq + 1;
-        if (next > _imsTcpAckNext) {
+        final next = (meta.seq + 1) & 0xFFFFFFFF;
+        if ((next - _imsTcpAckNext).toSigned(32) > 0) {
           _imsTcpAckNext = next;
         }
         sendFlags = tcpFlagAck;
@@ -1121,8 +1128,8 @@ class VowifiEpdgTunnel {
         advance++;
       }
       if (advance > 0) {
-        final next = meta.seq + advance;
-        if (next > _imsTcpAckNext) {
+        final next = (meta.seq + advance) & 0xFFFFFFFF;
+        if ((next - _imsTcpAckNext).toSigned(32) > 0) {
           _imsTcpAckNext = next;
         }
         sendFlags = tcpFlagAck;

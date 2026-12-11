@@ -126,7 +126,7 @@ class VowifiSmsClient {
             remotePort: 5060,
             innerIpsec: false,
             timeout: Duration(
-              seconds: _vEffectiveTransport == 'tcp' ? 4 : 3,
+              milliseconds: _vEffectiveTransport == 'tcp' ? 4000 : 2500,
             ),
           );
           if (tcpOk) {
@@ -209,6 +209,13 @@ class VowifiSmsClient {
     _pendingResponse = null;
     _pendingRequest = null;
     _serviceRoutes = const [];
+    _securityVerify = '';
+    _srvSpiC = 0;
+    _srvSpiS = 0;
+    _srvPortC = 0;
+    _srvPortS = 0;
+    _srvAlg = 'hmac-sha-1-96';
+    _srvEalg = 'null';
     _registrationExpires = null;
     _registeredDuration = null;
     _digest.clear();
@@ -219,10 +226,29 @@ class VowifiSmsClient {
     _emitState(VowifiSmsConnectionState.disconnected, info: 'Disconnected');
   }
 
+  Future<void> _ensureTransportReady() async {
+    final conn = _connection;
+    if (conn is! _TunnelSipConnection ||
+        !conn.useTcp ||
+        conn.tunnel.isTcpConnected) {
+      return;
+    }
+    final reconnected = await conn.tunnel.connectTcp(
+      remotePort: conn.remotePort,
+      innerIpsec: _securityVerify.isNotEmpty,
+      timeout: const Duration(seconds: 3),
+    );
+    if (!reconnected) {
+      _log('TCP reconnect failed; falling back to UDP');
+      conn.useTcp = false;
+    }
+  }
+
   Future<void> sendTextSms(String to, String text) async {
     if (_state != VowifiSmsConnectionState.registered) {
       throw StateError('Not registered');
     }
+    await _ensureTransportReady();
     _smsReportQueue.clear();
     _smsReportNotifier = null;
     final rpdu = SmsCodec.encodeSubmitRpdu(
@@ -321,6 +347,7 @@ class VowifiSmsClient {
   }
 
   Future<void> _performRegister() async {
+    await _ensureTransportReady();
     _log(
       'trying REGISTER via P-CSCF ${_connection!.remoteHost}:${_connection!.remotePort}',
     );
@@ -359,7 +386,9 @@ class VowifiSmsClient {
       final isResync =
           _lastDigestAka != null && _lastDigestAka!.auts.isNotEmpty;
       final connection = _connection;
-      if (!isResync && securityServer.isNotEmpty && _useSecAgree) {
+      final hasNewSecurityServer =
+          !isResync && securityServer.isNotEmpty && _useSecAgree;
+      if (hasNewSecurityServer) {
         _applySecurityServerSelection(securityServer);
       }
       var authHeader = authHeaderRaw;
@@ -369,9 +398,8 @@ class VowifiSmsClient {
           !authHeader.toLowerCase().contains('integrity-protected=')) {
         authHeader = '$authHeader, integrity-protected=yes';
       }
-      if (connection is _TunnelSipConnection &&
-          !isResync &&
-          _useSecAgree &&
+      if (hasNewSecurityServer &&
+          connection is _TunnelSipConnection &&
           _lastDigestAka != null &&
           _lastDigestAka!.ik.isNotEmpty &&
           _lastDigestAka!.ck.isNotEmpty) {
@@ -1502,7 +1530,7 @@ class VowifiSmsClient {
 
   static final String _vEffectiveTransport = _env('NK_V_TCP')
       ? 'tcp'
-      : _envStr('NK_V_TRANSPORT', 'udp').toLowerCase();
+      : _envStr('NK_V_TRANSPORT', 'auto').toLowerCase();
   static final int _vPcscfIdx =
       int.tryParse(Platform.environment['NK_V_PCSCF_IDX'] ?? '') ?? -1;
   static final String _vAuthMode = _envStr('NK_V_AUTH', 'digest').toLowerCase();
@@ -1550,7 +1578,7 @@ class VowifiSmsClient {
         .split('\r\n')
         .where((line) => line.isNotEmpty)
         .join(' | ');
-    _logVisible('$prefix $lines');
+    _log('$prefix $lines');
   }
 
   void _logResponse(_SipMessage msg) {
