@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
@@ -29,6 +31,7 @@ import 'utils/locale_utils.dart';
 
 import './src/rust/frb_generated.dart';
 import 'utils/platform_adapter.dart';
+import 'vowifi_selftest.dart';
 
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 final GlobalKey<ScaffoldMessengerState> scaffoldMessengerKey =
@@ -44,6 +47,13 @@ final double _sentryTracesSampleRate =
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await _initRust();
+
+  // Headless self-test for scripted runs; see lib/vowifi_selftest.dart.
+  final selfTest = Platform.environment['NLPA2_SELFTEST'];
+  if (selfTest != null && selfTest.trim().isNotEmpty) {
+    await runVowifiSelfTest(selfTest.trim());
+    return;
+  }
 
   final packageInfo = await PackageInfo.fromPlatform();
   final version = packageInfo.version;

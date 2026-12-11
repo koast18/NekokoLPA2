@@ -54,6 +54,9 @@ class VowifiSmsClient {
   int _secPortC = 0;
   int _secPortS = 0;
   String _securityVerify = '';
+  /// Cleared when the P-CSCF rejects the security agreement and plain SIP over
+  /// the ePDG tunnel has to be used instead.
+  bool _useSecAgree = true;
   int _srvSpiC = 0;
   int _srvSpiS = 0;
   int _srvPortC = 0;
@@ -275,7 +278,17 @@ class VowifiSmsClient {
     // _log('DEBUG REGISTER size: ${step1.length} bytes');
     _logRequest('REGISTER step1 send', step1);
     var response = await _sendRequestAwaitResponse(step1);
-    _log('REGISTER step1 status=${response.startLine}');
+    _logVisible('REGISTER step1 status=${response.startLine}');
+    if (_useSecAgree && const <int>{400, 420, 421}.contains(response.statusCode)) {
+      // The P-CSCF refused the security agreement itself. Retry the plain
+      // REGISTER; IMS IPsec is only required when Security-Server is offered.
+      _logVisible(
+        'REGISTER ${response.statusCode} with sec-agree; retrying without it',
+      );
+      _useSecAgree = false;
+      response = await _sendRequestAwaitResponse(_buildRegister());
+      _logVisible('REGISTER step1 (no sec-agree) status=${response.startLine}');
+    }
     var authRound = 0;
     var expiryRetried = false;
     while (true) {
@@ -325,18 +338,18 @@ class VowifiSmsClient {
       } else {
         response = await _sendRequestAwaitResponse(step2);
       }
-      _log('REGISTER step2 status round=$authRound: ${response.startLine}');
+      _logVisible('REGISTER step2 status round=$authRound: ${response.startLine}');
       authRound++;
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      _log(
+      _logVisible(
         'REGISTER rejected status=${response.startLine} require="${response.header('require')}" proxy-require="${response.header('proxy-require')}" unsupported="${response.header('unsupported')}" warning="${response.header('warning')}"',
       );
       // Full response dump: a 400 from a P-CSCF rarely says why in one header.
-      _log('REGISTER rejected headers: ${response.headers}');
+      _logVisible('REGISTER rejected headers: ${response.headers}');
       if (response.body.isNotEmpty) {
-        _log(
+        _logVisible(
           'REGISTER rejected body: '
           '${String.fromCharCodes(response.body).replaceAll(RegExp(r'\s+'), ' ')}',
         );
@@ -677,16 +690,19 @@ class VowifiSmsClient {
       ['To', '<${_identityUri()}>'],
       ['Call-ID', _registerCallId],
       ['CSeq', '${_cseq++} REGISTER'],
-      ['Require', 'sec-agree'],
-      ['Proxy-Require', 'sec-agree'],
+      if (_useSecAgree) ...<List<String>>[
+        ['Require', 'sec-agree'],
+        ['Proxy-Require', 'sec-agree'],
+      ],
       ['Contact', contact],
       ['Expires', (_registrationExpires ?? config.registerExpires).toString()],
       ['Allow', 'INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, NOTIFY, OPTIONS'],
-      ['Supported', 'path, sec-agree'],
-      ['P-Visited-Network-ID', '"${config.domain}"'],
+      ['Supported', _useSecAgree ? 'path, sec-agree' : 'path'],
+      // No P-Visited-Network-ID: the working implementation does not send it,
+      // and a value that does not match the access PLMN is rejected with 400.
       ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=000000000000'],
       ['User-Agent', _iphoneUserAgent],
-      ['Security-Client', _securityClient()],
+      if (_useSecAgree) ['Security-Client', _securityClient()],
     ];
     if (_securityVerify.isNotEmpty) {
       headers.add(['Security-Verify', _securityVerify]);
@@ -1185,11 +1201,18 @@ class VowifiSmsClient {
     onLog?.call(line);
   }
 
+  /// Diagnostics that must reach the application log, not only the dialog that
+  /// started the operation.
+  void _logVisible(String line) {
+    onLog?.call(line);
+    _events.add(VowifiSmsEvent.info(line));
+  }
+
   // ignore: unused_element -- kept for debugging the exchange
   void _logRequest(String prefix, List<int> raw) {
     final msg = _SipMessage.parse(raw);
-    _log('$prefix ${msg.startLine}');
-    _log('headers=${msg.headers}');
+    _logVisible('$prefix ${msg.startLine}');
+    _logVisible('$prefix headers=${msg.headers}');
   }
 
   void _logResponse(_SipMessage msg) {
