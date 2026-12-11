@@ -2088,11 +2088,12 @@ Uint8List _buildEncryptedRequest({
     bootstrap.skAi,
     raw,
   ).sublist(0, algs.integLength);
-  return Uint8List.fromList(<int>[
-    if (bootstrap.natDetected) ...const <int>[0, 0, 0, 0],
-    ...raw,
-    ...icv,
-  ]);
+  // The non-ESP marker is added by _sendDatagram()/_IkeDatagramCodec.frame for
+  // every IKE message once NAT-T is in use. Prepending it here as well put two
+  // markers (8 zero bytes) in front of the IKE header, so the ePDG stripped one
+  // and then parsed an all-zero initiator SPI, discarding the message without a
+  // reply. That is why the attach died on the first IKE_AUTH with a timeout.
+  return Uint8List.fromList(<int>[...raw, ...icv]);
 }
 
 Uint8List _buildInnerPayloads(List<_Payload> payloads) {
