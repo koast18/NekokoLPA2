@@ -245,6 +245,7 @@ class VowifiSimService {
     required bool tlsSkipVerify,
     String sipServerOverride = '',
     String deviceIdentity = '',
+    String epdgServerOverride = '',
   }) {
     final normalizedSipServer = sipServerOverride.trim();
     final mncLength = info.mncLength == 2 || info.mncLength == 3
@@ -258,7 +259,13 @@ class VowifiSimService {
     final mnc = imsi.substring(3, 3 + mncLength);
     final paddedMnc = mnc.padLeft(3, '0');
     final domain = 'ims.mnc$paddedMnc.mcc$mcc.3gppnetwork.org';
-    final epdgServer = 'epdg.epc.mnc$paddedMnc.mcc$mcc.pub.3gppnetwork.org';
+    // An explicit ePDG wins over the derived FQDN. The derived name is not
+    // resolvable from every network (a carrier's DNS is often the only
+    // resolver for it), which is why OpenVoWiFi exposes the same override.
+    final customEpdg = epdgServerOverride.trim();
+    final epdgServer = customEpdg.isNotEmpty
+        ? customEpdg
+        : 'epdg.epc.mnc$paddedMnc.mcc$mcc.pub.3gppnetwork.org';
     final username = info.impi.contains('@')
         ? info.impi.split('@').first
         : imsi;
@@ -270,8 +277,11 @@ class VowifiSimService {
     final sipServer = normalizedSipServer.isNotEmpty
         ? normalizedSipServer
         : '$domain:$defaultPort';
+    // SMSC is optional: an eUICC profile frequently ships an empty EF_SMSP,
+    // and OpenVoWiFi likewise treats it as optional (learned from incoming
+    // messages). Refusing to start here would block VoWiFi entirely.
     if (info.smsc.trim().isEmpty) {
-      throw StateError('SMSC unavailable on current profile');
+      _log.warning('SMSC unavailable on current profile; continuing without it');
     }
     return VowifiSmsConfig(
       sipServer: sipServer,
