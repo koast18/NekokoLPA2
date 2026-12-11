@@ -1339,7 +1339,9 @@ Future<_AuthState> _continueIkeAuth({
     inner: initialInner,
   );
   onInfo?.call(
-    'go_ike_auth1 profile=imsclient-exact plain_len=${_buildInnerPayloads(initialInner).length}',
+    'go_ike_auth1 [b2] profile=imsclient-exact plain_len=${_buildInnerPayloads(initialInner).length}'
+    ' natt=$natt remote=$remoteAddress:$remotePort raw_len=${initial.length}'
+    ' head=${initial.sublist(0, 12).map((b) => b.toRadixString(16).padLeft(2, '0')).join()}',
   );
   await _sendDatagram(
     outer,
