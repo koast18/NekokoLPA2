@@ -279,16 +279,6 @@ class VowifiSmsClient {
     _logRequest('REGISTER step1 send', step1);
     var response = await _sendRequestAwaitResponse(step1);
     _logVisible('REGISTER step1 status=${response.startLine}');
-    if (_useSecAgree && const <int>{400, 420, 421}.contains(response.statusCode)) {
-      // The P-CSCF refused the security agreement itself. Retry the plain
-      // REGISTER; IMS IPsec is only required when Security-Server is offered.
-      _logVisible(
-        'REGISTER ${response.statusCode} with sec-agree; retrying without it',
-      );
-      _useSecAgree = false;
-      response = await _sendRequestAwaitResponse(_buildRegister());
-      _logVisible('REGISTER step1 (no sec-agree) status=${response.startLine}');
-    }
     var authRound = 0;
     var expiryRetried = false;
     while (true) {
@@ -690,7 +680,7 @@ class VowifiSmsClient {
       ['To', '<${_identityUri()}>'],
       ['Call-ID', _registerCallId],
       ['CSeq', '${_cseq++} REGISTER'],
-      if (_useSecAgree) ...<List<String>>[
+      if (_useSecAgree && !_vNoRequire) ...<List<String>>[
         ['Require', 'sec-agree'],
         ['Proxy-Require', 'sec-agree'],
       ],
@@ -700,7 +690,13 @@ class VowifiSmsClient {
       ['Supported', _useSecAgree ? 'path, sec-agree' : 'path'],
       // No P-Visited-Network-ID: the working implementation does not send it,
       // and a value that does not match the access PLMN is rejected with 400.
-      ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=000000000000'],
+      if (!_vNoPani)
+        ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=000000000000'],
+      if (_vPrefId) ['P-Preferred-Identity', '<${_identityUri()}>'],
+      if (_vAcceptContact) ...<List<String>>[
+        ['Accept-Contact', '*;+g.3gpp.smsip'],
+        ['Accept-Contact', '*;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"'],
+      ],
       ['User-Agent', _iphoneUserAgent],
       if (_useSecAgree) ['Security-Client', _securityClient()],
     ];
@@ -886,7 +882,7 @@ class VowifiSmsClient {
     // Parameter order and the icsi-ref tag follow the implementation that is
     // known to register against real carriers (OpenVoWiFi).
     return '<sip:${config.username}@$host:$port;transport=${endpoint.sipTransport.toLowerCase()}>'
-        ';+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"'
+        '${_vNoContactIcsi ? '' : ';+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"'}'
         ';+g.3gpp.smsip'
         ';+sip.instance="$instance"'
         ';expires=$expires';
@@ -902,9 +898,13 @@ class VowifiSmsClient {
 
   String _securityClient() {
     final portC = _secPortC > 0 ? _secPortC : (_connection?.localPort ?? 0);
-    final portS = _secPortS > 0 ? _secPortS : (_connection?.localPort ?? 0);
-    return 'ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; prot=esp; mod=trans; '
+    final basePortS = _secPortS > 0 ? _secPortS : (_connection?.localPort ?? 0);
+    // Two SAs, two local ports: port-c and port-s must differ.
+    final portS = _vPortSplit ? basePortS + 1 : basePortS;
+    String mech(String ealg) =>
+        'ipsec-3gpp; alg=hmac-sha-1-96; ealg=$ealg; prot=esp; mod=trans; '
         'spi-c=$_secSpiC; spi-s=$_secSpiS; port-c=$portC; port-s=$portS';
+    return _vAesCbc ? '${mech('aes-cbc')}, ${mech('null')}' : mech('null');
   }
 
   String _initialRegisterAuthorization() {
@@ -1197,6 +1197,19 @@ class VowifiSmsClient {
     );
   }
 
+  // Interoperability switches, set from the environment so one build can probe
+  // several REGISTER shapes against a live P-CSCF.
+  static bool _env(String key) =>
+      (Platform.environment[key] ?? '') == '1';
+  static final bool _vPortSplit = _env('NK_V_PORTSPLIT');
+  static final bool _vPrefId = _env('NK_V_PREFID');
+  static final bool _vAcceptContact = _env('NK_V_ACCEPT');
+  static final bool _vNoPani = _env('NK_V_NOPANI');
+  static final bool _vNoContactIcsi = _env('NK_V_NOCONTACTICSI');
+  static final bool _vAesCbc = _env('NK_V_AESCBC');
+  static final bool _vNoRequire = _env('NK_V_NOREQUIRE');
+  static final String _vImpu = Platform.environment['NK_V_IMPU'] ?? '';
+
   void _log(String line) {
     onLog?.call(line);
   }
@@ -1319,6 +1332,9 @@ class VowifiSmsClient {
       message.header('cseq').trim().split(RegExp(r'\s+')).join(' ');
 
   String _identityUri() {
+    if (_vImpu.trim().isNotEmpty) {
+      return _vImpu.trim();
+    }
     if (_preferredIdentityOverride.trim().isNotEmpty) {
       return _preferredIdentityOverride.trim();
     }
