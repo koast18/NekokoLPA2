@@ -273,7 +273,7 @@ class VowifiSmsClient {
     );
     final step1 = _buildRegister();
     // _log('DEBUG REGISTER size: ${step1.length} bytes');
-    // _logRequest('REGISTER step1 send', step1);
+    _logRequest('REGISTER step1 send', step1);
     var response = await _sendRequestAwaitResponse(step1);
     _log('REGISTER step1 status=${response.startLine}');
     var authRound = 0;
@@ -309,7 +309,7 @@ class VowifiSmsClient {
         authHeaderValue: authHeader,
       );
       // _log('REGISTER step2 authz: $authHeader');
-      // _logRequest('REGISTER step2 send round=0', step2);
+      _logRequest('REGISTER step2 send round=$authRound', step2);
       final connection = _connection;
       if (connection is _TunnelSipConnection &&
           _lastDigestAka != null &&
@@ -333,6 +333,14 @@ class VowifiSmsClient {
       _log(
         'REGISTER rejected status=${response.startLine} require="${response.header('require')}" proxy-require="${response.header('proxy-require')}" unsupported="${response.header('unsupported')}" warning="${response.header('warning')}"',
       );
+      // Full response dump: a 400 from a P-CSCF rarely says why in one header.
+      _log('REGISTER rejected headers: ${response.headers}');
+      if (response.body.isNotEmpty) {
+        _log(
+          'REGISTER rejected body: '
+          '${String.fromCharCodes(response.body).replaceAll(RegExp(r'\s+'), ' ')}',
+        );
+      }
       _serviceRoutes = const [];
       throw StateError('REGISTER failed: ${response.startLine}');
     }
@@ -673,18 +681,20 @@ class VowifiSmsClient {
       ['Proxy-Require', 'sec-agree'],
       ['Contact', contact],
       ['Expires', (_registrationExpires ?? config.registerExpires).toString()],
-      ['Supported', 'outbound, path, gruu'],
+      ['Allow', 'INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, NOTIFY, OPTIONS'],
+      ['Supported', 'path, sec-agree'],
       ['P-Visited-Network-ID', '"${config.domain}"'],
-      ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=ffffffffffff'],
+      ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=000000000000'],
       ['User-Agent', _iphoneUserAgent],
       ['Security-Client', _securityClient()],
     ];
     if (_securityVerify.isNotEmpty) {
       headers.add(['Security-Verify', _securityVerify]);
     }
-    if (initial) {
-      headers.add(['Authorization', _initialRegisterAuthorization()]);
-    } else {
+    // The initial REGISTER carries no Authorization at all. A Digest header
+    // with empty response/nonce is not a valid credential and a strict P-CSCF
+    // answers it with 400 instead of the 401 challenge.
+    if (!initial) {
       headers.add([authHeaderName, authHeaderValue]);
     }
     return _buildRequest(
@@ -856,7 +866,14 @@ class VowifiSmsClient {
         : configuredIdentity;
     final instance = '<urn:gsma:imei:$deviceIdentity>';
     final host = _sipUriHost(endpoint.localHost);
-    return '<sip:${config.username}@$host:$port;transport=${endpoint.sipTransport.toLowerCase()}>;+g.3gpp.smsip;reg-id=1;ob;+sip.instance="$instance"';
+    final expires = _registrationExpires ?? config.registerExpires;
+    // Parameter order and the icsi-ref tag follow the implementation that is
+    // known to register against real carriers (OpenVoWiFi).
+    return '<sip:${config.username}@$host:$port;transport=${endpoint.sipTransport.toLowerCase()}>'
+        ';+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"'
+        ';+g.3gpp.smsip'
+        ';+sip.instance="$instance"'
+        ';expires=$expires';
   }
 
   String _firstNonEmpty(String a, String b) {
@@ -870,7 +887,8 @@ class VowifiSmsClient {
   String _securityClient() {
     final portC = _secPortC > 0 ? _secPortC : (_connection?.localPort ?? 0);
     final portS = _secPortS > 0 ? _secPortS : (_connection?.localPort ?? 0);
-    return 'ipsec-3gpp;alg=hmac-md5-96;ealg=null;mod=trans;port-c=$portC;port-s=$portS;prot=esp;spi-c=$_secSpiC;spi-s=$_secSpiS';
+    return 'ipsec-3gpp; alg=hmac-sha-1-96; ealg=null; prot=esp; mod=trans; '
+        'spi-c=$_secSpiC; spi-s=$_secSpiS; port-c=$portC; port-s=$portS';
   }
 
   String _initialRegisterAuthorization() {
