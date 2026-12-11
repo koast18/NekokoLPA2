@@ -83,10 +83,10 @@ class SmsCodec {
     }
 
     final tpdu = <int>[
-      0x21,
+      0x01,
       mr & 0xFF,
       address.digits,
-      0x91,
+      address.toa,
       ...address.bytes,
       0x00,
       dcs,
@@ -321,8 +321,14 @@ class SmsCodec {
     var index = 2;
     final oaLength = raw[index++];
     index += oaLength;
+    if (index >= raw.length) {
+      return null;
+    }
     final daLength = raw[index++];
     index += daLength;
+    if (index >= raw.length) {
+      return null;
+    }
     final udLength = raw[index++];
     if (index + udLength > raw.length) {
       return null;
@@ -354,8 +360,9 @@ class SmsCodec {
   }
 
   static _EncodedAddress _encodeAddressSemiOctet(String address) {
-    var digits = _normalizeDialableAddress(address);
-    digits = digits.replaceFirst('+', '');
+    final normalized = _normalizeDialableAddress(address);
+    final isInternational = normalized.startsWith('+');
+    var digits = normalized.replaceFirst('+', '');
     if (digits.isEmpty) {
       throw ArgumentError('Empty destination');
     }
@@ -374,7 +381,7 @@ class SmsCodec {
       final hi = _nibble(digits[index + 1]);
       bytes.add(lo | (hi << 4));
     }
-    return _EncodedAddress(bytes, digitCount);
+    return _EncodedAddress(bytes, digitCount, isInternational ? 0x91 : 0x81);
   }
 
   static String _normalizeDialableAddress(String address) {
@@ -450,6 +457,10 @@ class SmsCodec {
     int toa = 0x91,
   }) {
     final ton = (toa >> 4) & 0x07;
+    if (ton == 0x05) {
+      final septets = (digits * 4) ~/ 7;
+      return _unpackGsm7(raw, septets);
+    }
     final hasPlus = ton == 0x01;
     final output = StringBuffer(hasPlus ? '+' : '');
     for (final value in raw) {
@@ -531,7 +542,7 @@ class SmsCodec {
           return _unpackGsm7WithOffset(
             raw,
             textSeptets < 0 ? 0 : textSeptets,
-            skipBits,
+            skipSeptets * 7,
           );
         }
         return _unpackGsm7(raw, udl);
@@ -683,10 +694,11 @@ class _CpimPayload {
 }
 
 class _EncodedAddress {
-  const _EncodedAddress(this.bytes, this.digits);
+  const _EncodedAddress(this.bytes, this.digits, [this.toa = 0x91]);
 
   final List<int> bytes;
   final int digits;
+  final int toa;
 }
 
 class _PackedGsm7 {

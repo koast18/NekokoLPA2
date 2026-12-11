@@ -262,14 +262,14 @@ class VowifiSmsClient {
     _log(
       'SMS submit to=$to smsc=${config.smsc} req-uri=$requestUri to-uri=$toUri mr=${_smsMr - 1} rpdu=${_hex(rpdu)}',
     );
-    var response = await _sendRequestAwaitResponse(
-      _buildMessageRequest(
-        requestUri: requestUri,
-        toUri: toUri,
-        body: rpdu,
-        contentType: 'application/vnd.3gpp.sms',
-      ),
+    final reqMsg = _buildMessageRequest(
+      requestUri: requestUri,
+      toUri: toUri,
+      body: rpdu,
+      contentType: 'application/vnd.3gpp.sms',
     );
+    _logRequest('SMS MESSAGE send', reqMsg);
+    var response = await _sendRequestAwaitResponse(reqMsg);
     if (response.statusCode == 494) {
       final securityServer = response.header('security-server');
       if (securityServer.isNotEmpty) {
@@ -334,11 +334,13 @@ class VowifiSmsClient {
         break;
       }
       final upper = report.text.toUpperCase();
-      if (upper.contains('SMS-SUBMIT-REPORT FAILURE')) {
+      if (upper.contains('SMS-SUBMIT-REPORT FAILURE') ||
+          upper.contains('SMS-RP-ERROR')) {
         throw StateError('MESSAGE failed: ${report.text}');
       }
       if (upper.contains('SMS-SUBMIT-REPORT ACCEPTED') ||
-          upper.contains('SMS-STATUS-REPORT')) {
+          upper.contains('SMS-STATUS-REPORT') ||
+          upper.contains('SMS-RP-ACK')) {
         _log('SMS report: ${report.text}');
         return;
       }
@@ -645,6 +647,8 @@ class VowifiSmsClient {
           _viaBranch(message) == _viaBranch(request) &&
           _viaBranch(request).isNotEmpty) {
         pending.complete(message);
+      } else {
+        _logResponse(message);
       }
       return;
     }
@@ -652,7 +656,7 @@ class VowifiSmsClient {
     switch (message.method) {
       case 'MESSAGE':
         _log(
-          'MESSAGE received content-type="${message.header('content-type')}" from="${message.header('from')}"',
+          'MESSAGE received content-type="${message.header('content-type')}" from="${message.header('from')}" pai="${message.header('p-asserted-identity')}" body=${_hex(message.body)}',
         );
         _sendResponse(message, 200, 'OK');
         final contentType = message.header('content-type');
@@ -773,6 +777,8 @@ class VowifiSmsClient {
     return message.direction == VowifiSmsDirection.system &&
         (upper.contains('SMS-SUBMIT-REPORT') ||
             upper.contains('SMS-STATUS-REPORT') ||
+            upper.contains('SMS-RP-ACK') ||
+            upper.contains('SMS-RP-ERROR') ||
             upper.contains('SMS-RPDU'));
   }
 
@@ -925,7 +931,7 @@ class VowifiSmsClient {
       ['Max-Forwards', '70'],
       ['From', '<${_identityUri()}>;tag=$_fromTag'],
       ['To', '<$toUri>'],
-      ['Call-ID', _randomToken(16)],
+      ['Call-ID', '${_randomToken(16)}@${endpoint.localHost}'],
       ['CSeq', '${_cseq++} MESSAGE'],
       ['Contact', _registerContact(endpoint, contactPort)],
       ['P-Preferred-Identity', '<${_identityUri()}>'],
@@ -933,6 +939,11 @@ class VowifiSmsClient {
         ['Require', 'sec-agree'],
         ['Proxy-Require', 'sec-agree'],
       ],
+      if (endpoint is _TunnelSipConnection)
+        [
+          'P-Access-Network-Info',
+          'IEEE-802.11;i-wlan-node-id=000000000000',
+        ],
       ['User-Agent', _vUserAgent.isNotEmpty ? _vUserAgent : _iphoneUserAgent],
       ['Content-Type', contentType],
       if (endpoint is _TunnelSipConnection)
@@ -945,13 +956,12 @@ class VowifiSmsClient {
     if (contentType.contains('application/vnd.3gpp.sms')) {
       headers.addAll(<List<String>>[
         ['Content-Transfer-Encoding', 'binary'],
-        ['P-Asserted-Identity', '<${_identityUri()}>'],
         [
           'Supported',
           _useSecAgree ? 'path, gruu, sec-agree' : 'path, gruu',
         ],
         ['Allow', 'MESSAGE'],
-        ['Accept-Contact', '*;+g.3gpp.smsip;require;explicit'],
+        ['Accept-Contact', '*;+g.3gpp.smsip'],
         ['Request-Disposition', 'no-fork'],
       ]);
     }
@@ -978,15 +988,10 @@ class VowifiSmsClient {
     required String inReplyTo,
     required List<int> body,
   }) {
-    final extraHeaders = <List<String>>[
-      ['Supported', 'path, gruu, sec-agree'],
-      ['Allow', 'MESSAGE'],
-      ['Accept-Contact', '*;+g.3gpp.smsip'],
-      ['Request-Disposition', 'no-fork'],
-    ];
+    final extraHeaders = <List<String>>[];
     final trimmedReplyTo = inReplyTo.trim();
     if (trimmedReplyTo.isNotEmpty) {
-      extraHeaders.insert(0, ['In-Reply-To', trimmedReplyTo]);
+      extraHeaders.add(['In-Reply-To', trimmedReplyTo]);
     }
     return _buildMessageRequest(
       requestUri: destination,
@@ -1701,17 +1706,11 @@ class VowifiSmsClient {
     return 'sip:${config.username}@${config.requestRealm}';
   }
 
-  String _smsRequestUri() {
-    var domain = config.requestRealm;
-    final privateIdentity = config.privateIdentity.trim();
-    final at = privateIdentity.indexOf('@');
-    if (at > 0 && at + 1 < privateIdentity.length) {
-      domain = privateIdentity.substring(at + 1).trim();
-    }
-    return 'sip:$domain';
-  }
+  String _smsRequestUri() => _smscPsiUri();
 
-  String _smscToUri() {
+  String _smscToUri() => _smscPsiUri();
+
+  String _smscPsiUri() {
     var smsc = config.smsc.trim().replaceFirst(RegExp(r'^(sip:|tel:)'), '');
     smsc = smsc.replaceFirst('+', '');
     var domain = config.requestRealm;
@@ -1720,7 +1719,10 @@ class VowifiSmsClient {
     if (at > 0 && at + 1 < privateIdentity.length) {
       domain = privateIdentity.substring(at + 1).trim();
     }
-    return 'sip:+$smsc@$domain';
+    if (smsc.isEmpty) {
+      return 'sip:$domain';
+    }
+    return 'sip:+$smsc@$domain;user=phone';
   }
 
   String _sipHostPort(String host, int port) {

@@ -8,6 +8,7 @@ import 'settings/app_settings.dart';
 import 'adapter/euicc_adapter.dart';
 import 'services/vowifi_sim_service.dart';
 import 'services/vowifi_sms_service.dart';
+import 'vowifi_sms/vowifi_sms_plugin.dart';
 
 /// Headless VoWiFi self-test, enabled with the NLPA2_SELFTEST environment
 /// variable. It runs the same code path the UI action runs — probe the card,
@@ -107,6 +108,48 @@ Future<void> runVowifiSelfTest(String scenario) async {
       'profile="${session.profileName}" state=${session.state} '
       'expires=${session.expiresAt}',
     );
+    if (scenario == 'sms') {
+      final smsTo = (Platform.environment['NLPA2_SELFTEST_SMS_TO'] ?? '')
+          .trim();
+      final smsText = Platform.environment['NLPA2_SELFTEST_SMS_TEXT'] ?? '';
+      if (smsTo.isEmpty || smsText.isEmpty) {
+        say('SELFTEST-FAIL missing NLPA2_SELFTEST_SMS_TO/TEXT');
+        exitCode = 2;
+        return;
+      }
+      final inboundCompleter = Completer<VowifiSmsMessage>();
+      final sub = session.client.events.listen((event) {
+        final msg = event.message;
+        if (msg == null) {
+          return;
+        }
+        say(
+          'SELFTEST-SMS-EVENT dir=${msg.direction.name} peer="${msg.peer}" '
+          'status="${msg.status ?? ''}" text="${msg.text}"',
+        );
+        if (msg.direction == VowifiSmsDirection.inbound &&
+            !inboundCompleter.isCompleted) {
+          inboundCompleter.complete(msg);
+        }
+      });
+      try {
+        say('STEP sms-send to="$smsTo" text="$smsText"');
+        await VowifiSmsService().sendTextSms(
+          session.id,
+          to: smsTo,
+          text: smsText,
+        );
+        say('STEP sms-sent waiting-inbound');
+        final reply = await inboundCompleter.future.timeout(
+          const Duration(seconds: 40),
+        );
+        say('SELFTEST-SMS-RX peer="${reply.peer}" text="${reply.text}"');
+        // Allow the automatic SIP MESSAGE (RP-ACK) to flush cleanly.
+        await Future<void>.delayed(const Duration(seconds: 2));
+      } finally {
+        await sub.cancel();
+      }
+    }
     say('SELFTEST-OK');
     exitCode = 0;
   } catch (error, stack) {
