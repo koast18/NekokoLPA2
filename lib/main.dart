@@ -48,10 +48,17 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await _initRust();
 
-  // Headless self-test for scripted runs; see lib/vowifi_selftest.dart.
+  // Scripted self-test; see lib/vowifi_selftest.dart. The UI is started first
+  // because plugin calls (notifications, USB) are serviced by the engine's
+  // platform thread, which only runs once a frame loop exists.
   final selfTest = Platform.environment['NLPA2_SELFTEST'];
   if (selfTest != null && selfTest.trim().isNotEmpty) {
-    await runVowifiSelfTest(selfTest.trim());
+    _runMain();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      Future<void>.delayed(const Duration(seconds: 2), () async {
+        await runVowifiSelfTest(selfTest.trim());
+      });
+    });
     return;
   }
 
