@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:logging/logging.dart';
 
 import 'adapter/composite_adapter.dart';
-import 'services/local_notification_service.dart';
 import 'settings/app_settings.dart';
 import 'adapter/euicc_adapter.dart';
 import 'services/vowifi_sim_service.dart';
@@ -23,6 +22,13 @@ import 'services/vowifi_sms_service.dart';
 /// Exit code 0 means the registration succeeded.
 Future<void> runVowifiSelfTest(String scenario) async {
   final out = stdout;
+  // Flush every line: a native crash still leaves the last step on disk.
+  void say(String line) {
+    out.writeln(line);
+    try {
+      out.flush();
+    } catch (_) {}
+  }
   Logger.root.level = Level.ALL;
   Logger.root.onRecord.listen((record) {
     out.writeln(
@@ -36,14 +42,15 @@ Future<void> runVowifiSelfTest(String scenario) async {
   var exitCode = 1;
   try {
     // The UI path requires the opt-in; a scripted run sets it here instead.
+    say('STEP appsettings-init');
     await AppSettings().init();
-    await LocalNotificationService().init();
+    say('STEP appsettings-done');
     await AppSettings().setVowifiEnabled(true, disclaimerAccepted: true);
-    out.writeln('SELFTEST-OPTIN enabled=${AppSettings().vowifiEnabled}');
+    say('STEP optin enabled=${AppSettings().vowifiEnabled}');
 
     final adapter = CompositeAdapter();
     final readers = await adapter.listReaders(force: true);
-    out.writeln('SELFTEST-READERS count=${readers.length}');
+    say('SELFTEST-READERS count=${readers.length}');
     for (final reader in readers) {
       out.writeln(
         'SELFTEST-READER name="${reader.name}" '
@@ -77,6 +84,7 @@ Future<void> runVowifiSelfTest(String scenario) async {
       return;
     }
 
+    say('STEP connect');
     final session = await VowifiSmsService().connectCurrentCard(
       adapter: adapter,
       reader: reader,
