@@ -149,6 +149,61 @@ Future<void> runVowifiSelfTest(String scenario) async {
       } finally {
         await sub.cancel();
       }
+    } else if (scenario == 'call') {
+      final callTo = (Platform.environment['NLPA2_SELFTEST_CALL_TO'] ?? '')
+          .trim();
+      if (callTo.isEmpty) {
+        say('SELFTEST-FAIL missing NLPA2_SELFTEST_CALL_TO');
+        exitCode = 2;
+        return;
+      }
+      final activeOrRtpCompleter = Completer<void>();
+      final endedCompleter = Completer<String>();
+      VowifiCallInfo? latestCall;
+      final sub = session.client.events.listen((event) {
+        final call = event.call;
+        if (call != null) {
+          latestCall = call;
+          say(
+            'SELFTEST-CALL-STATE state=${call.state.name} codec=${call.codec} '
+            'early=${call.earlyMedia} rtpTx=${call.rtpTx} rtpRx=${call.rtpRx} '
+            'rxFrames=${call.audioRxFrames} maxPeak=${call.audioMaxPeak}',
+          );
+          if ((call.state == VowifiCallState.active || call.earlyMedia) &&
+              call.rtpRx > 0 &&
+              !activeOrRtpCompleter.isCompleted) {
+            activeOrRtpCompleter.complete();
+          }
+        } else if (event.callCleared && !endedCompleter.isCompleted) {
+          endedCompleter.complete(event.error ?? event.info ?? 'ended');
+        }
+      });
+      try {
+        say('STEP call-dial to="$callTo"');
+        await VowifiSmsService().placeCall(session.id, to: callTo);
+        await Future.any(<Future<void>>[
+          activeOrRtpCompleter.future,
+          endedCompleter.future.then((reason) {
+            throw StateError('Call ended early: $reason');
+          }),
+        ]).timeout(const Duration(seconds: 25));
+        say('STEP call-media-flowing collecting 6s of audio');
+        await Future<void>.delayed(const Duration(seconds: 6));
+        final snapshot = session.client.activeCall ?? latestCall;
+        say(
+          'SELFTEST-CALL-STATS state=${snapshot?.state.name} codec=${snapshot?.codec} '
+          'rtpTx=${snapshot?.rtpTx} rtpRx=${snapshot?.rtpRx} '
+          'rxFrames=${snapshot?.audioRxFrames} maxPeak=${snapshot?.audioMaxPeak}',
+        );
+        if ((snapshot?.rtpRx ?? 0) <= 0 || (snapshot?.audioRxFrames ?? 0) <= 0) {
+          throw StateError('No inbound RTP audio frames received');
+        }
+        await VowifiSmsService().hangupCall(session.id);
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        say('SELFTEST-CALL-OK');
+      } finally {
+        await sub.cancel();
+      }
     }
     say('SELFTEST-OK');
     exitCode = 0;

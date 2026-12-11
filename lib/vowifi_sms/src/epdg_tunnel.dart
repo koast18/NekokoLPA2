@@ -164,6 +164,15 @@ class VowifiEpdgTunnel {
   bool _imsTcpSynSent = false;
   int _imsTcpSynInSeq = 0;
   int _imsTcpSynRetries = 0;
+  final Map<
+    int,
+    void Function(InternetAddress srcIp, int srcPort, Uint8List payload)
+  >
+  _udpListeners =
+      <
+        int,
+        void Function(InternetAddress srcIp, int srcPort, Uint8List payload)
+      >{};
 
   Stream<Uint8List> get packets => _packets.stream;
   Stream<({Uint8List data, bool viaServerFlow})> get packetEvents =>
@@ -172,6 +181,61 @@ class VowifiEpdgTunnel {
   String get pcscfHost => _pcscfAddress.address;
   int get pcscfPort => _pcscfPort;
   bool get isTcpConnected => _tcpClientActive && _tcpClientEstablished;
+
+  int allocateUdpPortPair() {
+    for (var attempt = 0; attempt < 64; attempt++) {
+      final candidate = 40000 + _secureRandom.nextInt(4000) * 2;
+      if (candidate == localPort ||
+          candidate == localServerPort ||
+          candidate + 1 == localPort ||
+          candidate + 1 == localServerPort ||
+          _udpListeners.containsKey(candidate) ||
+          _udpListeners.containsKey(candidate + 1)) {
+        continue;
+      }
+      return candidate;
+    }
+    return 40000 + _secureRandom.nextInt(4000) * 2;
+  }
+
+  void registerUdpListener(
+    int port,
+    void Function(InternetAddress srcIp, int srcPort, Uint8List payload)
+    listener,
+  ) {
+    if (port > 0 && port <= 65535) {
+      _udpListeners[port] = listener;
+    }
+  }
+
+  void unregisterUdpListener(int port) {
+    _udpListeners.remove(port);
+  }
+
+  Future<void> sendUdp({
+    required int srcPort,
+    required InternetAddress dstIp,
+    required int dstPort,
+    required Uint8List payload,
+  }) async {
+    if (_closed) {
+      return;
+    }
+    final inner = _buildIpPacket(
+      src: localAddress,
+      dst: dstIp,
+      protocol: 17,
+      payload: _buildUdpDatagram(
+        src: localAddress,
+        dst: dstIp,
+        srcPort: srcPort,
+        dstPort: dstPort,
+        payload: payload,
+      ),
+    );
+    final esp = _wrapEsp(inner);
+    await _sendDatagram(_outer, esp, _remoteAddress, _remotePort, natt: _natt);
+  }
   void setRemotePort(int port) {
     if (port > 0 && port <= 65535) {
       _pcscfPort = port;
@@ -653,6 +717,7 @@ class VowifiEpdgTunnel {
       } catch (_) {}
     }
     _closed = true;
+    _udpListeners.clear();
     final pending = _tcpSynAckCompleter;
     if (pending != null && !pending.isCompleted) {
       pending.complete(false);
@@ -735,6 +800,28 @@ class VowifiEpdgTunnel {
             tcp.meta!.srcPort == _tcpClientRemotePort &&
             tcp.meta!.dstPort == _tcpClientLocalPort) {
           _onClientTcpSegment(tcp.meta!, tcp.payload);
+          return;
+        }
+      }
+    }
+    if (_udpListeners.isNotEmpty) {
+      final parsedUdpIp = _parseIpPacket(payload);
+      if (parsedUdpIp != null &&
+          parsedUdpIp.protocol == 17 &&
+          parsedUdpIp.l4.length >= 8 &&
+          _constantEquals(parsedUdpIp.dst.rawAddress, localAddress.rawAddress)) {
+        final srcPort = _readU16(parsedUdpIp.l4, 0);
+        final dstPort = _readU16(parsedUdpIp.l4, 2);
+        final listener = _udpListeners[dstPort];
+        if (listener != null) {
+          final udpLength = _readU16(parsedUdpIp.l4, 4);
+          if (udpLength >= 8 && udpLength <= parsedUdpIp.l4.length) {
+            listener(
+              parsedUdpIp.src,
+              srcPort,
+              Uint8List.fromList(parsedUdpIp.l4.sublist(8, udpLength)),
+            );
+          }
           return;
         }
       }

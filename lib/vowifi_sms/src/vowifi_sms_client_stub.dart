@@ -28,6 +28,7 @@ class VowifiSmsClient {
   String get publicIdentity => '';
   List<String> get associatedIdentities => const <String>[];
   String get preferredIdentity => '';
+  VowifiCallInfo? get activeCall => null;
 
   void setPreferredIdentity(String identity) {}
 
@@ -44,4 +45,20 @@ class VowifiSmsClient {
   Future<void> sendTextSms(String to, String text) async {
     throw UnsupportedError('VoWiFi SMS is not available on this platform.');
   }
+
+  Future<void> placeCall(String to) async {
+    throw UnsupportedError('VoWiFi calling is not available on this platform.');
+  }
+
+  Future<void> answerCall() async {
+    throw UnsupportedError('VoWiFi calling is not available on this platform.');
+  }
+
+  Future<void> hangupOrRejectCall({String reason = 'Call ended'}) async {}
+
+  Future<void> sendDtmf(String digit) async {}
+
+  void setCallMuted(bool muted) {}
+
+  void setCallSpeaker(bool enabled) {}
 }

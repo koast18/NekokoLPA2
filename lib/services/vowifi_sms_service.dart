@@ -66,6 +66,7 @@ class VowifiSessionInfo {
   DateTime? expiresAt;
   Duration? totalDuration;
   DateTime? lastRenewalAttempt;
+  VowifiCallInfo? activeCall;
 
   Duration get remaining {
     final expiresAt = this.expiresAt;
@@ -418,6 +419,66 @@ class VowifiSmsService extends ChangeNotifier {
     });
   }
 
+  Future<void> placeCall(String sessionId, {required String to}) async {
+    _ensureAvailable();
+    final session = _sessions[sessionId];
+    if (session == null) {
+      throw StateError('Unknown VoWiFi session');
+    }
+    await session.client.placeCall(to);
+    session.activeCall = session.client.activeCall;
+    notifyListeners();
+  }
+
+  Future<void> answerCall(String sessionId) async {
+    _ensureAvailable();
+    final session = _sessions[sessionId];
+    if (session == null) {
+      throw StateError('Unknown VoWiFi session');
+    }
+    await session.client.answerCall();
+    session.activeCall = session.client.activeCall;
+    notifyListeners();
+  }
+
+  Future<void> hangupCall(String sessionId) async {
+    final session = _sessions[sessionId];
+    if (session == null) {
+      return;
+    }
+    await session.client.hangupOrRejectCall();
+    session.activeCall = session.client.activeCall;
+    notifyListeners();
+  }
+
+  Future<void> sendDtmf(String sessionId, String digit) async {
+    final session = _sessions[sessionId];
+    if (session == null) {
+      return;
+    }
+    await session.client.sendDtmf(digit);
+  }
+
+  void setCallMuted(String sessionId, bool muted) {
+    final session = _sessions[sessionId];
+    if (session == null) {
+      return;
+    }
+    session.client.setCallMuted(muted);
+    session.activeCall = session.client.activeCall;
+    notifyListeners();
+  }
+
+  void setCallSpeaker(String sessionId, bool enabled) {
+    final session = _sessions[sessionId];
+    if (session == null) {
+      return;
+    }
+    session.client.setCallSpeaker(enabled);
+    session.activeCall = session.client.activeCall;
+    notifyListeners();
+  }
+
   void _ensureAvailable() {
     if (!AppSettings().vowifiEnabled) {
       throw UnsupportedError(
@@ -551,6 +612,9 @@ class VowifiSmsService extends ChangeNotifier {
       if (event.message!.direction == VowifiSmsDirection.inbound) {
         unawaited(_notifyIncomingSms(session, event.message!));
       }
+    }
+    if (event.call != null || event.callCleared) {
+      session.activeCall = event.call;
     }
     notifyListeners();
   }

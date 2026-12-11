@@ -26,9 +26,11 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
   final VowifiSmsService _service = VowifiSmsService();
   final TextEditingController _toController = TextEditingController();
   final TextEditingController _messageController = TextEditingController();
+  final TextEditingController _dialController = TextEditingController();
   Timer? _ticker;
   String? _selectedSessionId;
   bool _formattingRecipient = false;
+  bool _showDtmfPad = false;
 
   @override
   void initState() {
@@ -40,14 +42,23 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
       }
     });
     _toController.addListener(_formatRecipientController);
+    _dialController.addListener(_onDialChanged);
+  }
+
+  void _onDialChanged() {
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   @override
   void dispose() {
     _ticker?.cancel();
     _toController.removeListener(_formatRecipientController);
+    _dialController.removeListener(_onDialChanged);
     _toController.dispose();
     _messageController.dispose();
+    _dialController.dispose();
     super.dispose();
   }
 
@@ -441,6 +452,8 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _buildDetailHero(context, session, wide: wide),
+            const SizedBox(height: 16),
+            _buildVoiceCallCard(context, session),
             if ((session.lastError ?? '').isNotEmpty) ...[
               const SizedBox(height: 16),
               _buildErrorBanner(context, session.lastError!),
@@ -692,6 +705,252 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
         ),
       ),
     );
+  }
+
+  Widget _buildVoiceCallCard(
+    BuildContext context,
+    VowifiSessionInfo session,
+  ) {
+    final theme = Theme.of(context);
+    final call = session.activeCall;
+    final canDial =
+        session.state == VowifiSmsConnectionState.registered &&
+        call == null &&
+        _dialController.text.trim().isNotEmpty;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.22),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(
+          color: call != null
+              ? theme.colorScheme.primary.withValues(alpha: 0.45)
+              : theme.colorScheme.outlineVariant.withValues(alpha: 0.25),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                call?.state == VowifiCallState.incoming
+                    ? Icons.ring_volume_rounded
+                    : Icons.phone_in_talk_rounded,
+                size: 18,
+                color: theme.colorScheme.primary,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'VoWiFi Voice Call',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const Spacer(),
+              if (call != null && call.codec.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    call.codec,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: theme.colorScheme.onPrimaryContainer,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (call == null) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _dialController,
+                    keyboardType: TextInputType.phone,
+                    inputFormatters: [
+                      FilteringTextInputFormatter.allow(RegExp(r'[0-9+*#\s()-]')),
+                    ],
+                    onSubmitted: (_) {
+                      if (canDial) {
+                        _guard(
+                          () => _service.placeCall(
+                            session.id,
+                            to: _dialController.text.trim(),
+                          ),
+                        );
+                      }
+                    },
+                    decoration: const InputDecoration(
+                      labelText: 'Phone number',
+                      hintText: '08080057463 or +44...',
+                      isDense: true,
+                      prefixIcon: Icon(Icons.dialpad_rounded, size: 18),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                FilledButton.icon(
+                  onPressed: canDial
+                      ? () => _guard(
+                          () => _service.placeCall(
+                            session.id,
+                            to: _dialController.text.trim(),
+                          ),
+                        )
+                      : null,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF1E9E52),
+                    foregroundColor: Colors.white,
+                  ),
+                  icon: const Icon(Icons.call_rounded, size: 18),
+                  label: const Text('Call'),
+                ),
+              ],
+            ),
+          ] else if (call.state == VowifiCallState.incoming) ...[
+            Text(
+              'Incoming call from ${VoWifiPrivacy.phoneNumber(call.peer)}',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 10,
+              children: [
+                FilledButton.icon(
+                  onPressed: () =>
+                      _guard(() => _service.answerCall(session.id)),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF1E9E52),
+                    foregroundColor: Colors.white,
+                  ),
+                  icon: const Icon(Icons.call_rounded, size: 18),
+                  label: const Text('Answer'),
+                ),
+                FilledButton.icon(
+                  onPressed: () =>
+                      _guard(() => _service.hangupCall(session.id)),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: theme.colorScheme.error,
+                    foregroundColor: theme.colorScheme.onError,
+                  ),
+                  icon: const Icon(Icons.call_end_rounded, size: 18),
+                  label: const Text('Decline'),
+                ),
+              ],
+            ),
+          ] else ...[
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        VoWifiPrivacy.phoneNumber(call.peer),
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _callStatusSummary(call),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: AppTheme.onSurfaceSubtle(context),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                FilledButton.icon(
+                  onPressed: () =>
+                      _guard(() => _service.hangupCall(session.id)),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: theme.colorScheme.error,
+                    foregroundColor: theme.colorScheme.onError,
+                  ),
+                  icon: const Icon(Icons.call_end_rounded, size: 18),
+                  label: const Text('Hang up'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilterChip(
+                  selected: call.muted,
+                  onSelected: (v) => _service.setCallMuted(session.id, v),
+                  avatar: Icon(
+                    call.muted ? Icons.mic_off_rounded : Icons.mic_rounded,
+                    size: 16,
+                  ),
+                  label: Text(call.muted ? 'Muted' : 'Mute'),
+                ),
+                FilterChip(
+                  selected: call.speaker,
+                  onSelected: (v) => _service.setCallSpeaker(session.id, v),
+                  avatar: const Icon(Icons.volume_up_rounded, size: 16),
+                  label: Text(call.speaker ? 'Boosted' : 'Speaker'),
+                ),
+                FilterChip(
+                  selected: _showDtmfPad,
+                  onSelected: (v) => setState(() => _showDtmfPad = v),
+                  avatar: const Icon(Icons.dialpad_rounded, size: 16),
+                  label: const Text('Keypad'),
+                ),
+              ],
+            ),
+            if (_showDtmfPad) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final d in '123456789*0#'.split(''))
+                    OutlinedButton(
+                      onPressed: () =>
+                          _guard(() => _service.sendDtmf(session.id, d)),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(44, 36),
+                        padding: EdgeInsets.zero,
+                      ),
+                      child: Text(d),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  String _callStatusSummary(VowifiCallInfo call) {
+    final base = switch (call.state) {
+      VowifiCallState.dialing => 'Dialing...',
+      VowifiCallState.ringing =>
+        call.earlyMedia ? 'Ringing (Early Media)' : 'Ringing...',
+      VowifiCallState.active =>
+        call.startedAt != null
+            ? 'Connected ${_formatRemaining(DateTime.now().difference(call.startedAt!))}'
+            : 'Connected',
+      VowifiCallState.ending => 'Ending...',
+      _ => call.state.name,
+    };
+    return '$base · RTP RX=${call.rtpRx} TX=${call.rtpTx}';
   }
 
   Widget _buildErrorBanner(BuildContext context, String text) {
@@ -1139,14 +1398,17 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
     if (sessionId == null) {
       return;
     }
-    final recipient = _normalizeE164(_toController.text);
+    final rawTo = _toController.text.trim().replaceAll(RegExp(r'[\s()-]'), '');
+    final recipient =
+        _normalizeE164(rawTo) ??
+        (RegExp(r'^[0-9]{3,15}$').hasMatch(rawTo) ? rawTo : null);
     if (recipient == null) {
       if (!mounted) {
         return;
       }
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Recipient must be an E.164 number like +12025550123'),
+          content: Text('Recipient must be E.164 (+12025550123) or a short code'),
         ),
       );
       return;
@@ -1214,7 +1476,7 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
   }
 
   String _heroMetadataLine(VowifiSessionInfo session) {
-    return 'Registered over ${session.readerName}, ICCID ${VoWifiPrivacy.identifiers(session.iccid)}, ready for SMS traffic.';
+    return 'Registered over ${session.readerName}, ICCID ${VoWifiPrivacy.identifiers(session.iccid)}, ready for VoWiFi voice & SMS.';
   }
 
   List<String> _sortedIdentities(VowifiSessionInfo session) {
