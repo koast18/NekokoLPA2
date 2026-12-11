@@ -1,0 +1,39 @@
+name: Windows fix build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/vowifi-device-identity]
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.47.2
+  GM_PSK_URL: https://key.9esim.com/psk
+
+jobs:
+  windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get
+      - run: flutter build windows --release --dart-define=APP_VARIANT=std --dart-define=GM_PSK_URL=${{ env.GM_PSK_URL }}
+      - name: Stage release tree
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $base = "ee.nekoko.nlpa2.windows-device-identity-fix-x64"
+          Compress-Archive -Path build\windows\x64\runner\Release\* `
+            -DestinationPath "dist\$base.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-fix
+          path: dist/*
+          if-no-files-found: error

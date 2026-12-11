@@ -1308,6 +1308,20 @@ Future<_AuthState> _continueIkeAuth({
   final idi = _buildRootNai(config);
   final childSpiI = _randomU32();
   var messageId = 1;
+  // TS 24.302 7.2.2: the UE includes DEVICE_IDENTITY only in the IKE_AUTH
+  // response to an ePDG that asked for it. Sending it unsolicited makes ePDGs
+  // that parse the notify reject or silently drop the first IKE_AUTH, which
+  // shows up as an IKE_AUTH timeout before any EAP-AKA exchange.
+  var deviceIdentityRequested = false;
+  List<_Payload> pendingDeviceIdentity() => deviceIdentityRequested
+      ? <_Payload>[
+          _encodeDeviceIdentityNotify(
+            config.deviceIdentity.trim().isEmpty
+                ? _defaultDeviceIdentity
+                : config.deviceIdentity,
+          ),
+        ]
+      : const <_Payload>[];
   final initialInner = <_Payload>[
     _Payload(kind: _payloadIdi, body: _encodeIdPayload(3, idi)),
     _Payload(kind: _payloadIdr, body: _encodeIdPayload(2, 'ims')),
@@ -1317,11 +1331,6 @@ Future<_AuthState> _continueIkeAuth({
     _Payload(kind: _payloadTsr, body: _encodeTsAnyDualStack()),
     _encodeRawNotify(_notifyInitialContact, const <int>[]),
     _encodeRawNotify(_notifyEapOnly, const <int>[]),
-    _encodeDeviceIdentityNotify(
-      config.deviceIdentity.trim().isEmpty
-          ? _defaultDeviceIdentity
-          : config.deviceIdentity,
-    ),
   ];
   final initial = _buildEncryptedRequest(
     bootstrap: bootstrap,
@@ -1351,6 +1360,11 @@ Future<_AuthState> _continueIkeAuth({
       messageId: messageId,
     );
     responderId ??= response.idr;
+    if (response.notifies.any(
+      (notify) => notify.type == _notifyDeviceIdentity,
+    )) {
+      deviceIdentityRequested = true;
+    }
     onInfo?.call(
       'ike_auth msgid=$messageId payloads=${response.payloads} notifies=${response.notifies.length}(${_formatNotifies(response.notifies)}) eap=${response.eap != null}',
     );
@@ -1398,6 +1412,7 @@ Future<_AuthState> _continueIkeAuth({
             kind: _payloadEap,
             body: _buildAkaIdentityResponse(eap.identifier, idi),
           ),
+          ...pendingDeviceIdentity(),
         ],
       );
       await _sendDatagram(
@@ -1438,6 +1453,7 @@ Future<_AuthState> _continueIkeAuth({
                 auts: aka.auts,
               ),
             ),
+            ...pendingDeviceIdentity(),
           ],
         );
         onInfo?.call('EAP-AKA synchronization failure; sending AUTS');
@@ -1470,6 +1486,7 @@ Future<_AuthState> _continueIkeAuth({
             kind: _payloadEap,
             body: _buildAkaChallengeResponse(eap.identifier, aka.res, keys[0]),
           ),
+          ...pendingDeviceIdentity(),
         ],
       );
       await _sendDatagram(
