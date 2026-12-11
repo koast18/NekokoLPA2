@@ -22,22 +22,34 @@ import 'services/vowifi_sms_service.dart';
 /// Exit code 0 means the registration succeeded.
 Future<void> runVowifiSelfTest(String scenario) async {
   final out = stdout;
-  // Flush every line: a native crash still leaves the last step on disk.
+  // stdout is claimed by the Flutter engine (flush throws), so every line also
+  // goes to a file synchronously: a native crash still leaves the last step.
+  final logFile = File(
+    Platform.environment['NLPA2_SELFTEST_LOG'] ??
+        '${File(Platform.resolvedExecutable).parent.path}${Platform.pathSeparator}selftest.log',
+  );
+  try {
+    logFile.writeAsStringSync('', flush: true);
+  } catch (_) {}
   void say(String line) {
-    out.writeln(line);
     try {
-      out.flush();
+      logFile.writeAsStringSync(
+        '$line\n',
+        mode: FileMode.append,
+        flush: true,
+      );
+    } catch (_) {}
+    try {
+      out.writeln(line);
     } catch (_) {}
   }
   Logger.root.level = Level.ALL;
   Logger.root.onRecord.listen((record) {
-    out.writeln(
-      '${record.level.name} ${record.loggerName}: ${record.message}',
-    );
+    say('${record.level.name} ${record.loggerName}: ${record.message}');
   });
 
-  out.writeln('SELFTEST-START scenario=$scenario');
-  out.writeln('SELFTEST-PLATFORM ${Platform.operatingSystem} '
+  say('SELFTEST-START scenario=$scenario');
+  say('SELFTEST-PLATFORM ${Platform.operatingSystem} '
       '${Platform.operatingSystemVersion}');
   var exitCode = 1;
   try {
@@ -52,13 +64,13 @@ Future<void> runVowifiSelfTest(String scenario) async {
     final readers = await adapter.listReaders(force: true);
     say('SELFTEST-READERS count=${readers.length}');
     for (final reader in readers) {
-      out.writeln(
+      say(
         'SELFTEST-READER name="${reader.name}" '
         'raw=${reader.source.supportsRawApdu} source=${reader.source.runtimeType}',
       );
     }
     if (readers.isEmpty) {
-      out.writeln('SELFTEST-FAIL no reader');
+      say('SELFTEST-FAIL no reader');
       exitCode = 2;
       return;
     }
@@ -66,20 +78,20 @@ Future<void> runVowifiSelfTest(String scenario) async {
       (r) => r.source.supportsRawApdu,
       orElse: () => readers.first,
     );
-    out.writeln('SELFTEST-USING "${reader.name}"');
+    say('SELFTEST-USING "${reader.name}"');
 
     if (scenario == 'probe') {
       final info = await VowifiSimService().probe(
         adapter,
         reader,
-        onLog: (line) => out.writeln('[probe] $line'),
+        onLog: (line) => say('[probe] $line'),
       );
-      out.writeln(
+      say(
         'SELFTEST-PROBE iccid=${info.iccid} imsi=${info.imsi} '
         'mncLength=${info.mncLength} smsc=${info.smsc} '
         'impi=${info.impi} impu=${info.impu} domain=${info.isimDomain}',
       );
-      out.writeln('SELFTEST-OK');
+      say('SELFTEST-OK');
       exitCode = 0;
       return;
     }
@@ -88,18 +100,18 @@ Future<void> runVowifiSelfTest(String scenario) async {
     final session = await VowifiSmsService().connectCurrentCard(
       adapter: adapter,
       reader: reader,
-      onLog: (line) => out.writeln('[vowifi] $line'),
+      onLog: (line) => say('[vowifi] $line'),
     );
-    out.writeln(
+    say(
       'SELFTEST-SESSION iccid=${session.iccid} '
       'profile="${session.profileName}" state=${session.state} '
       'expires=${session.expiresAt}',
     );
-    out.writeln('SELFTEST-OK');
+    say('SELFTEST-OK');
     exitCode = 0;
   } catch (error, stack) {
-    out.writeln('SELFTEST-FAIL $error');
-    out.writeln('$stack');
+    say('SELFTEST-FAIL $error');
+    say('$stack');
   } finally {
     // stdout.flush() throws when the sink is already bound to a stream, so it
     // must never be allowed to skip the exit below.
