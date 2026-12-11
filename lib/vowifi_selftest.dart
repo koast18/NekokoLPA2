@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:logging/logging.dart';
 
 import 'adapter/composite_adapter.dart';
+import 'services/local_notification_service.dart';
+import 'settings/app_settings.dart';
 import 'adapter/euicc_adapter.dart';
 import 'services/vowifi_sim_service.dart';
 import 'services/vowifi_sms_service.dart';
@@ -33,6 +35,12 @@ Future<void> runVowifiSelfTest(String scenario) async {
       '${Platform.operatingSystemVersion}');
   var exitCode = 1;
   try {
+    // The UI path requires the opt-in; a scripted run sets it here instead.
+    await AppSettings().init();
+    await LocalNotificationService().init();
+    await AppSettings().setVowifiEnabled(true, disclaimerAccepted: true);
+    out.writeln('SELFTEST-OPTIN enabled=${AppSettings().vowifiEnabled}');
+
     final adapter = CompositeAdapter();
     final readers = await adapter.listReaders(force: true);
     out.writeln('SELFTEST-READERS count=${readers.length}');
