@@ -1139,14 +1139,14 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
     if (sessionId == null) {
       return;
     }
-    final recipient = _normalizeE164(_toController.text);
+    final recipient = _normalizeSmsRecipient(_toController.text);
     if (recipient == null) {
       if (!mounted) {
         return;
       }
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Recipient must be an E.164 number like +12025550123'),
+          content: Text('Recipient must be E.164 (+12025550123) or a short code'),
         ),
       );
       return;
@@ -1429,7 +1429,7 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
     VowifiSessionInfo session,
   ) {
     final peer = _messagePeerLabel(message, session);
-    final normalized = _normalizeE164(peer);
+    final normalized = _normalizeSmsRecipient(peer);
     if (normalized == null) {
       return;
     }
@@ -1437,6 +1437,12 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
       text: normalized,
       selection: TextSelection.collapsed(offset: normalized.length),
     );
+  }
+
+  String? _normalizeSmsRecipient(String value) {
+    final cleaned = value.trim().replaceAll(RegExp(r'[\s()-]'), '');
+    return _normalizeE164(cleaned) ??
+        (RegExp(r'^[0-9]{3,15}$').hasMatch(cleaned) ? cleaned : null);
   }
 
   void _formatRecipientController() {

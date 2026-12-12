@@ -233,6 +233,9 @@ class VowifiSmsClient {
     if (_state != VowifiSmsConnectionState.registered) {
       throw StateError('Not registered');
     }
+    if (config.smsc.trim().isEmpty) {
+      throw StateError('SMSC unavailable on current profile');
+    }
     await _ensureTransportReady();
     _smsReportQueue.clear();
     _smsReportNotifier = null;
@@ -245,7 +248,7 @@ class VowifiSmsClient {
     final requestUri = _smsRequestUri();
     final toUri = _smscToUri();
     _log(
-      'SMS submit to=$to smsc=${config.smsc} req-uri=$requestUri to-uri=$toUri mr=${_smsMr - 1} rpdu=${_hex(rpdu)}',
+      'SMS submit to=$to smsc=${config.smsc} req-uri=$requestUri to-uri=$toUri mr=${_smsMr - 1}',
     );
     var response = await _sendRequestAwaitResponse(
       _buildMessageRequest(
@@ -319,11 +322,13 @@ class VowifiSmsClient {
         break;
       }
       final upper = report.text.toUpperCase();
-      if (upper.contains('SMS-SUBMIT-REPORT FAILURE')) {
+      if (upper.contains('SMS-SUBMIT-REPORT FAILURE') ||
+          upper.contains('SMS-RP-ERROR')) {
         throw StateError('MESSAGE failed: ${report.text}');
       }
       if (upper.contains('SMS-SUBMIT-REPORT ACCEPTED') ||
-          upper.contains('SMS-STATUS-REPORT')) {
+          upper.contains('SMS-STATUS-REPORT') ||
+          upper.contains('SMS-RP-ACK')) {
         _log('SMS report: ${report.text}');
         return;
       }
@@ -508,9 +513,8 @@ class VowifiSmsClient {
   void _requireConfig() {
     if (config.sipServer.trim().isEmpty ||
         config.domain.trim().isEmpty ||
-        config.username.trim().isEmpty ||
-        config.smsc.trim().isEmpty) {
-      throw ArgumentError('Missing SIP server, domain, username, or SMSC.');
+        config.username.trim().isEmpty) {
+      throw ArgumentError('Missing SIP server, domain, or username.');
     }
   }
 
@@ -649,6 +653,7 @@ class VowifiSmsClient {
                   body: ack,
                 ),
               ),
+              viaServerFlow: _activeInboundViaServerFlow,
             );
             _log('SMS RP-ACK sent to=$destination');
           }
@@ -744,6 +749,8 @@ class VowifiSmsClient {
     return message.direction == VowifiSmsDirection.system &&
         (upper.contains('SMS-SUBMIT-REPORT') ||
             upper.contains('SMS-STATUS-REPORT') ||
+            upper.contains('SMS-RP-ACK') ||
+            upper.contains('SMS-RP-ERROR') ||
             upper.contains('SMS-RPDU'));
   }
 
@@ -917,15 +924,10 @@ class VowifiSmsClient {
     required String inReplyTo,
     required List<int> body,
   }) {
-    final extraHeaders = <List<String>>[
-      ['Supported', 'path, gruu, sec-agree'],
-      ['Allow', 'MESSAGE'],
-      ['Accept-Contact', '*;+g.3gpp.smsip'],
-      ['Request-Disposition', 'no-fork'],
-    ];
+    final extraHeaders = <List<String>>[];
     final trimmedReplyTo = inReplyTo.trim();
     if (trimmedReplyTo.isNotEmpty) {
-      extraHeaders.insert(0, ['In-Reply-To', trimmedReplyTo]);
+      extraHeaders.add(['In-Reply-To', trimmedReplyTo]);
     }
     return _buildMessageRequest(
       requestUri: destination,
@@ -1006,6 +1008,19 @@ class VowifiSmsClient {
         _challengeHeader(message).isNotEmpty;
   }
 
+  String _contactUser() {
+    final id = _identityUri().trim();
+    final lower = id.toLowerCase();
+    if (lower.startsWith('sip:') || lower.startsWith('sips:')) {
+      final rest = id.substring(id.indexOf(':') + 1);
+      final at = rest.indexOf('@');
+      if (at > 0) {
+        return rest.substring(0, at);
+      }
+    }
+    return config.username;
+  }
+
   /// Formats a 14..16 digit IMEI/IMEISV into RFC 7254 `TAC-SNR-spare` form.
   static String _formatGsmaImeiUrn(String raw) {
     final digits = raw.replaceAll(RegExp(r'\D'), '');
@@ -1025,7 +1040,7 @@ class VowifiSmsClient {
     final instance = '<urn:gsma:imei:${_formatGsmaImeiUrn(deviceIdentity)}>';
     final host = _sipUriHost(endpoint.localHost);
     final expires = _registrationExpires ?? config.registerExpires;
-    return '<sip:${config.username}@$host:$port;transport=${endpoint.sipTransport.toLowerCase()}>;+g.3gpp.smsip;+sip.instance="$instance";expires=$expires';
+    return '<sip:${_contactUser()}@$host:$port;transport=${endpoint.sipTransport.toLowerCase()}>;+g.3gpp.smsip;+sip.instance="$instance";expires=$expires';
   }
 
   String _firstNonEmpty(String a, String b) {
@@ -1517,17 +1532,11 @@ class VowifiSmsClient {
     return 'sip:${config.username}@${config.requestRealm}';
   }
 
-  String _smsRequestUri() {
-    var domain = config.requestRealm;
-    final privateIdentity = config.privateIdentity.trim();
-    final at = privateIdentity.indexOf('@');
-    if (at > 0 && at + 1 < privateIdentity.length) {
-      domain = privateIdentity.substring(at + 1).trim();
-    }
-    return 'sip:$domain';
-  }
+  String _smsRequestUri() => _smscPsiUri();
 
-  String _smscToUri() {
+  String _smscToUri() => _smscPsiUri();
+
+  String _smscPsiUri() {
     var smsc = config.smsc.trim().replaceFirst(RegExp(r'^(sip:|tel:)'), '');
     smsc = smsc.replaceFirst('+', '');
     var domain = config.requestRealm;
@@ -1536,7 +1545,10 @@ class VowifiSmsClient {
     if (at > 0 && at + 1 < privateIdentity.length) {
       domain = privateIdentity.substring(at + 1).trim();
     }
-    return 'sip:+$smsc@$domain';
+    if (smsc.isEmpty) {
+      return 'sip:$domain';
+    }
+    return 'sip:+$smsc@$domain;user=phone';
   }
 
   String _sipHostPort(String host, int port) {
