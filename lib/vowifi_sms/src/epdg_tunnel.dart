@@ -19,6 +19,7 @@ class VowifiEpdgTunnel {
   VowifiEpdgTunnel._({
     required this.localAddress,
     required this.localPort,
+    required this.localServerPort,
     required InternetAddress remoteAddress,
     required int remotePort,
     required RawDatagramSocket outer,
@@ -55,9 +56,11 @@ class VowifiEpdgTunnel {
     _inbox.packetHandler = _handleOuterDatagram;
     _inbox.errorHandler = (error, stackTrace) {
       if (!_packets.isClosed) _packets.addError(error, stackTrace);
+      if (!_packetEvents.isClosed) _packetEvents.addError(error, stackTrace);
     };
     _inbox.doneHandler = () {
       if (!_packets.isClosed) _packets.close();
+      if (!_packetEvents.isClosed) _packetEvents.close();
     };
     if (_natt) {
       _nattKeepalive = Timer.periodic(
@@ -69,6 +72,7 @@ class VowifiEpdgTunnel {
 
   final InternetAddress localAddress;
   final int localPort;
+  final int localServerPort;
   late final InternetAddress _remoteAddress;
   late final int _remotePort;
   late final RawDatagramSocket _outer;
@@ -82,24 +86,34 @@ class VowifiEpdgTunnel {
   late final Uint8List _integOut;
   late final int _integLength;
   late final String _integAlgorithm;
-  late final InternetAddress _pcscfAddress;
+  late InternetAddress _pcscfAddress;
   late int _pcscfPort;
   late final void Function(String info)? _onInfo;
   Timer? _nattKeepalive;
   final StreamController<Uint8List> _packets =
       StreamController<Uint8List>.broadcast();
+  final StreamController<({Uint8List data, bool viaServerFlow})> _packetEvents =
+      StreamController<({Uint8List data, bool viaServerFlow})>.broadcast();
 
   int _seqOut = 1;
   bool _closed = false;
   bool _imsSecEnabled = false;
   int _imsSpiOut = 0;
   int _imsSpiIn = 0;
+  int _imsServerSpiOut = 0;
+  int _imsServerSpiIn = 0;
   int _imsSeqOut = 1;
   final Map<int, int> _imsSeqBySpi = <int, int>{};
+  String _imsAuthAlg = 'md5';
+  String _imsEncAlg = 'null';
   Uint8List _imsAuthKey = Uint8List(0);
+  Uint8List _imsEncKey = Uint8List(0);
   int _imsPortOut = 0;
   int _imsPortIn = 0;
   int _imsPeerPortIn = 0;
+  int _imsServerPortOut = 0;
+  int _imsServerPortIn = 0;
+  int _imsServerPeerPortIn = 0;
   final List<
     ({
       int spiIn,
@@ -107,7 +121,11 @@ class VowifiEpdgTunnel {
       int portOut,
       int portIn,
       int peerPortIn,
+      String authAlg,
+      String encAlg,
       Uint8List authKey,
+      Uint8List encKey,
+      bool isServerFlow,
     })
   >
   _imsCandidates =
@@ -118,9 +136,22 @@ class VowifiEpdgTunnel {
           int portOut,
           int portIn,
           int peerPortIn,
+          String authAlg,
+          String encAlg,
           Uint8List authKey,
+          Uint8List encKey,
+          bool isServerFlow,
         })
       >[];
+  bool _tcpClientActive = false;
+  bool _tcpClientEstablished = false;
+  bool _tcpClientProtected = false;
+  int _tcpClientLocalPort = 0;
+  int _tcpClientRemotePort = 0;
+  int _tcpClientSeqOut = 0;
+  int _tcpClientAckNext = 0;
+  Completer<bool>? _tcpSynAckCompleter;
+  final Map<int, Uint8List> _tcpOooBuffer = <int, Uint8List>{};
   bool _imsTcpMode = false;
   bool _imsTcpEstablished = false;
   int _imsTcpLocalPort = 0;
@@ -132,8 +163,12 @@ class VowifiEpdgTunnel {
   int _imsTcpSynRetries = 0;
 
   Stream<Uint8List> get packets => _packets.stream;
+  Stream<({Uint8List data, bool viaServerFlow})> get packetEvents =>
+      _packetEvents.stream;
   String get pcscfHost => _pcscfAddress.address;
   int get pcscfPort => _pcscfPort;
+  bool get isTcpConnected => _tcpClientActive && _tcpClientEstablished;
+
   void setRemotePort(int port) {
     if (port > 0 && port <= 65535) {
       _pcscfPort = port;
@@ -147,19 +182,40 @@ class VowifiEpdgTunnel {
     required int portIn,
     required int peerPortIn,
     required Uint8List ik,
+    Uint8List? ck,
+    String alg = 'hmac-md5-96',
+    String ealg = 'null',
+    int serverSpiIn = 0,
+    int serverSpiOut = 0,
+    int portS = 0,
+    int peerServerPortC = 0,
   }) {
     if (spiIn == 0 || spiOut == 0 || ik.isEmpty) {
       return;
     }
+    final authAlg = _normalizeImsAuthAlg(alg);
+    final encAlg = _normalizeImsEncAlg(ealg);
+    final derivedAuthKey = _deriveImsAuthKey(authAlg, ik);
+    final derivedEncKey = _deriveImsEncKey(encAlg, ck ?? Uint8List(0));
+    if (encAlg == 'aes-cbc' && derivedEncKey.length < 16) {
+      return;
+    }
     final sameTuple =
-        _imsSecEnabled && _imsSpiIn == spiIn && _imsSpiOut == spiOut;
+        _imsSecEnabled &&
+        _imsSpiIn == spiIn &&
+        _imsSpiOut == spiOut &&
+        _imsAuthAlg == authAlg &&
+        _imsEncAlg == encAlg;
     _imsSecEnabled = true;
     _imsSpiIn = spiIn;
     _imsSpiOut = spiOut;
     if (!sameTuple || _imsSeqOut == 0) {
       _imsSeqOut = _imsSeqBySpi[spiOut] ?? 1;
     }
-    _imsAuthKey = Uint8List.fromList(ik);
+    _imsAuthAlg = authAlg;
+    _imsEncAlg = encAlg;
+    _imsAuthKey = derivedAuthKey;
+    _imsEncKey = derivedEncKey;
     _imsPortOut = portC > 0 ? portC : localPort;
     _imsPortIn = portIn > 0 ? portIn : _imsPortOut;
     _imsPeerPortIn = peerPortIn > 0 ? peerPortIn : _pcscfPort;
@@ -170,8 +226,32 @@ class VowifiEpdgTunnel {
       portOut: _imsPortOut,
       portIn: _imsPortIn,
       peerPortIn: _imsPeerPortIn,
+      authAlg: _imsAuthAlg,
+      encAlg: _imsEncAlg,
       authKey: _imsAuthKey,
+      encKey: _imsEncKey,
+      isServerFlow: false,
     );
+    if (serverSpiIn != 0 && serverSpiOut != 0) {
+      _imsServerSpiIn = serverSpiIn;
+      _imsServerSpiOut = serverSpiOut;
+      _imsServerPortOut = portS > 0 ? portS : localServerPort;
+      _imsServerPortIn = _imsServerPortOut;
+      _imsServerPeerPortIn = peerServerPortC > 0 ? peerServerPortC : 5060;
+      _imsSeqBySpi.putIfAbsent(serverSpiOut, () => 1);
+      _addImsCandidate(
+        spiIn: _imsServerSpiIn,
+        spiOut: _imsServerSpiOut,
+        portOut: _imsServerPortOut,
+        portIn: _imsServerPortIn,
+        peerPortIn: _imsServerPeerPortIn,
+        authAlg: _imsAuthAlg,
+        encAlg: _imsEncAlg,
+        authKey: _imsAuthKey,
+        encKey: _imsEncKey,
+        isServerFlow: true,
+      );
+    }
   }
 
   static Future<VowifiEpdgTunnel> attach({
@@ -266,7 +346,8 @@ class VowifiEpdgTunnel {
                 InternetAddress.tryParse('0.0.0.0') ??
                 InternetAddress.anyIPv4);
       final childKeys = _deriveChildKeys(sa, auth);
-      final localPort = 10000 + _secureRandom.nextInt(50000);
+      final localPort = 31000 + _secureRandom.nextInt(4000) * 2;
+      final localServerPort = localPort + 1;
       onInfo?.call(
         'ePDG bootstrap responder=${target.address.address}:$remotePort local=${localIp.address}:0 spi_i=${_hex(sa.localSpi)} spi_r=${_hex(sa.remoteSpi)} transforms=${_transformSummary(sa.selected)} natt=${sa.natDetected}',
       );
@@ -292,6 +373,7 @@ class VowifiEpdgTunnel {
       return VowifiEpdgTunnel._(
         localAddress: localIp,
         localPort: localPort,
+        localServerPort: localServerPort,
         remoteAddress: target.address,
         remotePort: remotePort,
         outer: outer,
@@ -316,49 +398,253 @@ class VowifiEpdgTunnel {
     }
   }
 
+  Future<bool> connectTcp({
+    required int remotePort,
+    required bool innerIpsec,
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    if (_closed) {
+      return false;
+    }
+    await closeTcp();
+    _tcpClientActive = true;
+    _tcpClientEstablished = false;
+    _tcpClientProtected = innerIpsec;
+    _tcpClientLocalPort = localPort;
+    _tcpClientRemotePort = remotePort;
+    _tcpClientSeqOut = _randomU32();
+    _tcpClientAckNext = 0;
+    _tcpOooBuffer.clear();
+    final completer = Completer<bool>();
+    _tcpSynAckCompleter = completer;
+    final synSeq = _tcpClientSeqOut;
+    _tcpClientSeqOut = (_tcpClientSeqOut + 1) & 0xFFFFFFFF;
+
+    Future<void> sendSyn() async {
+      final syn = _buildTcpSegment(
+        src: localAddress,
+        dst: _pcscfAddress,
+        srcPort: _tcpClientLocalPort,
+        dstPort: _tcpClientRemotePort,
+        seq: synSeq,
+        ack: 0,
+        flags: 0x02,
+        window: 65535,
+        options: Uint8List.fromList(const <int>[2, 4, 0x05, 0x50]),
+        payload: Uint8List(0),
+      );
+      _onInfo?.call(
+        'soft-esp tcp tx SYN seq=$synSeq $_tcpClientLocalPort->$_tcpClientRemotePort protected=$_tcpClientProtected',
+      );
+      await _sendInnerIp(
+        protocol: 6,
+        l4Payload: syn,
+        protected: _tcpClientProtected,
+        onServerFlow: false,
+      );
+    }
+
+    await sendSyn();
+    final retryTimer = Timer(timeout ~/ 2, () {
+      if (_tcpClientActive &&
+          !_tcpClientEstablished &&
+          !completer.isCompleted) {
+        unawaited(sendSyn().catchError((Object _) {}));
+      }
+    });
+    try {
+      final ok = await completer.future.timeout(timeout, onTimeout: () => false);
+      if (!ok) {
+        _tcpClientActive = false;
+        _tcpClientEstablished = false;
+      }
+      return ok;
+    } finally {
+      retryTimer.cancel();
+      if (identical(_tcpSynAckCompleter, completer)) {
+        _tcpSynAckCompleter = null;
+      }
+    }
+  }
+
+  Future<void> closeTcp() async {
+    final pending = _tcpSynAckCompleter;
+    if (pending != null && !pending.isCompleted) {
+      pending.complete(false);
+    }
+    _tcpSynAckCompleter = null;
+    if (_tcpClientActive && _tcpClientEstablished && !_closed) {
+      try {
+        final fin = _buildTcpSegment(
+          src: localAddress,
+          dst: _pcscfAddress,
+          srcPort: _tcpClientLocalPort,
+          dstPort: _tcpClientRemotePort,
+          seq: _tcpClientSeqOut,
+          ack: _tcpClientAckNext,
+          flags: 0x11,
+          window: 65535,
+          options: Uint8List(0),
+          payload: Uint8List(0),
+        );
+        _tcpClientSeqOut = (_tcpClientSeqOut + 1) & 0xFFFFFFFF;
+        await _sendInnerIp(
+          protocol: 6,
+          l4Payload: fin,
+          protected: _tcpClientProtected,
+          onServerFlow: false,
+        );
+      } catch (_) {}
+    }
+    _tcpClientActive = false;
+    _tcpClientEstablished = false;
+    _tcpOooBuffer.clear();
+  }
+
+  Future<void> _sendInnerIp({
+    required int protocol,
+    required Uint8List l4Payload,
+    required bool protected,
+    required bool onServerFlow,
+  }) async {
+    final spiOut = onServerFlow && _imsServerSpiOut != 0
+        ? _imsServerSpiOut
+        : _imsSpiOut;
+    final inner = protected
+        ? _buildIpPacket(
+            src: localAddress,
+            dst: _pcscfAddress,
+            protocol: 50,
+            payload: _buildImsEspPacket(
+              spi: spiOut,
+              seq: _nextImsSeq(spiOut),
+              authAlg: _imsAuthAlg,
+              authKey: _imsAuthKey,
+              encAlg: _imsEncAlg,
+              encKey: _imsEncKey,
+              nextHeader: protocol,
+              payload: l4Payload,
+            ),
+          )
+        : _buildIpPacket(
+            src: localAddress,
+            dst: _pcscfAddress,
+            protocol: protocol,
+            payload: l4Payload,
+          );
+    final esp = _wrapEsp(inner);
+    await _sendDatagram(_outer, esp, _remoteAddress, _remotePort, natt: _natt);
+  }
+
   Future<void> send(Uint8List payload) async {
     if (_closed) {
       throw StateError('Tunnel is closed');
     }
-    final inner = _imsSecEnabled
-        ? (() {
-            final tcp = _buildImsTcpDataPacket(payload);
-            if (tcp != null) {
-              return tcp;
-            }
-            return _buildIpPacket(
-              src: localAddress,
-              dst: _pcscfAddress,
-              protocol: 50,
-              payload: _buildImsNullEspPacket(
-                spi: _imsSpiOut,
-                seq: _nextImsSeq(_imsSpiOut),
-                authKey: _imsAuthKey,
-                nextHeader: 17,
-                payload: _buildUdpDatagram(
-                  src: localAddress,
-                  dst: _pcscfAddress,
-                  srcPort: _imsPortOut,
-                  dstPort: _pcscfPort,
-                  payload: payload,
-                ),
-              ),
-            );
-          })()
-        : _buildIpUdp(
-            src: localAddress,
-            dst: _pcscfAddress,
-            srcPort: localPort,
-            dstPort: _pcscfPort,
-            payload: payload,
-          );
-    final esp = _wrapEsp(inner);
-    // Similar to Go soft-esp tx logs.
-    await _sendDatagram(_outer, esp, _remoteAddress, _remotePort, natt: _natt);
+    if (_tcpClientActive && _tcpClientEstablished) {
+      const maxChunk = 1200;
+      for (var offset = 0; offset < payload.length; offset += maxChunk) {
+        final end = min(offset + maxChunk, payload.length);
+        final chunk = Uint8List.sublistView(payload, offset, end);
+        final seq = _tcpClientSeqOut;
+        _tcpClientSeqOut = (_tcpClientSeqOut + chunk.length) & 0xFFFFFFFF;
+        final tcp = _buildTcpSegment(
+          src: localAddress,
+          dst: _pcscfAddress,
+          srcPort: _tcpClientLocalPort,
+          dstPort: _tcpClientRemotePort,
+          seq: seq,
+          ack: _tcpClientAckNext,
+          flags: 0x18,
+          window: 65535,
+          options: Uint8List(0),
+          payload: chunk,
+        );
+        await _sendInnerIp(
+          protocol: 6,
+          l4Payload: tcp,
+          protected: _tcpClientProtected,
+          onServerFlow: false,
+        );
+      }
+      return;
+    }
+    if (_imsSecEnabled) {
+      final tcp = _buildImsTcpDataPacket(payload);
+      if (tcp != null) {
+        final esp = _wrapEsp(tcp);
+        await _sendDatagram(_outer, esp, _remoteAddress, _remotePort, natt: _natt);
+        return;
+      }
+      await _sendInnerIp(
+        protocol: 17,
+        l4Payload: _buildUdpDatagram(
+          src: localAddress,
+          dst: _pcscfAddress,
+          srcPort: _imsPortOut,
+          dstPort: _pcscfPort,
+          payload: payload,
+        ),
+        protected: true,
+        onServerFlow: false,
+      );
+      return;
+    }
+    await _sendInnerIp(
+      protocol: 17,
+      l4Payload: _buildUdpDatagram(
+        src: localAddress,
+        dst: _pcscfAddress,
+        srcPort: localPort,
+        dstPort: _pcscfPort,
+        payload: payload,
+      ),
+      protected: false,
+      onServerFlow: false,
+    );
+  }
+
+  Future<void> sendOnServerFlow(Uint8List payload) async {
+    if (_closed) {
+      throw StateError('Tunnel is closed');
+    }
+    if (_imsSecEnabled && _imsTcpMode && _imsTcpEstablished) {
+      final tcp = _buildImsTcpDataPacket(payload);
+      if (tcp != null) {
+        final esp = _wrapEsp(tcp);
+        await _sendDatagram(_outer, esp, _remoteAddress, _remotePort, natt: _natt);
+        return;
+      }
+    }
+    if (_imsSecEnabled && _imsServerSpiOut != 0) {
+      await _sendInnerIp(
+        protocol: 17,
+        l4Payload: _buildUdpDatagram(
+          src: localAddress,
+          dst: _pcscfAddress,
+          srcPort: _imsServerPortOut > 0 ? _imsServerPortOut : localServerPort,
+          dstPort: _imsServerPeerPortIn > 0 ? _imsServerPeerPortIn : 5060,
+          payload: payload,
+        ),
+        protected: true,
+        onServerFlow: true,
+      );
+      return;
+    }
+    await send(payload);
   }
 
   Future<void> close() async {
+    if (_tcpClientActive && _tcpClientEstablished && !_closed) {
+      try {
+        await closeTcp();
+      } catch (_) {}
+    }
     _closed = true;
+    final pending = _tcpSynAckCompleter;
+    if (pending != null && !pending.isCompleted) {
+      pending.complete(false);
+    }
+    _tcpSynAckCompleter = null;
     _nattKeepalive?.cancel();
     _nattKeepalive = null;
     _inbox.packetHandler = null;
@@ -366,7 +652,18 @@ class VowifiEpdgTunnel {
     _inbox.doneHandler = null;
     await _inbox.close();
     _packets.close();
+    _packetEvents.close();
     _outer.close();
+  }
+
+  void _emitPacket(Uint8List data, {required bool viaServerFlow}) {
+    _onInfo?.call('soft-esp rx sip len=${data.length}');
+    if (!_packets.isClosed) {
+      _packets.add(data);
+    }
+    if (!_packetEvents.isClosed && _packetEvents.hasListener) {
+      _packetEvents.add((data: data, viaServerFlow: viaServerFlow));
+    }
   }
 
   void _sendNattKeepalive() {
@@ -387,20 +684,46 @@ class VowifiEpdgTunnel {
     }
     if (_imsSecEnabled) {
       final ims = _tryDecodeImsWithCandidates(payload);
-      if (ims.payload != null) {
-        _onInfo?.call('soft-esp rx sip len=${ims.payload!.length}');
-        // _onInfo?.call(
-        //   'soft-esp rx sip dump:\n${_formatSipPayloadForLog(ims.payload!)}',
-        // );
-        _packets.add(ims.payload!);
+      if (ims.meta?.tcp != null) {
+        final meta = ims.meta!.tcp!;
+        if (_tcpClientActive &&
+            _tcpClientProtected &&
+            !ims.meta!.isServerFlow &&
+            meta.dstPort == _tcpClientLocalPort &&
+            meta.srcPort == _tcpClientRemotePort) {
+          _onClientTcpSegment(meta, ims.payload);
+        } else {
+          _onImsTcpSegment(meta, ims.payload?.length ?? 0, ims.meta!.spiIn);
+          if (ims.payload != null) {
+            _emitPacket(ims.payload!, viaServerFlow: true);
+          }
+        }
         return;
       }
-      if (ims.meta?.tcp != null) {
-        _onImsTcpSegment(ims.meta!.tcp!, 0, ims.meta!.spiIn);
+      if (ims.payload != null) {
+        _emitPacket(ims.payload!, viaServerFlow: ims.meta?.isServerFlow ?? false);
         return;
       }
       if (ims.reason.isNotEmpty) {
         _onInfo?.call('soft-esp rx drop ims reason=${ims.reason}');
+      }
+    }
+    if (_tcpClientActive && !_tcpClientProtected) {
+      final parsedIp = _parseIpPacket(payload);
+      if (parsedIp != null &&
+          parsedIp.protocol == 6 &&
+          _constantEquals(parsedIp.dst.rawAddress, localAddress.rawAddress) &&
+          _constantEquals(parsedIp.src.rawAddress, _pcscfAddress.rawAddress)) {
+        final tcp = _extractSipFromTcpSegment(
+          parsedIp.l4,
+          localPort: _tcpClientLocalPort,
+        );
+        if (tcp.meta != null &&
+            tcp.meta!.srcPort == _tcpClientRemotePort &&
+            tcp.meta!.dstPort == _tcpClientLocalPort) {
+          _onClientTcpSegment(tcp.meta!, tcp.payload);
+          return;
+        }
       }
     }
     final sip = _extractUdpPayload(
@@ -411,9 +734,7 @@ class VowifiEpdgTunnel {
       remotePort: _pcscfPort,
     );
     if (sip != null) {
-      _onInfo?.call('soft-esp rx sip len=${sip.length}');
-      // _onInfo?.call('soft-esp rx sip dump:\n${_formatSipPayloadForLog(sip)}');
-      _packets.add(sip);
+      _emitPacket(sip, viaServerFlow: false);
       return;
     }
     final anySrcSip = _extractUdpPayloadAnySource(
@@ -422,20 +743,109 @@ class VowifiEpdgTunnel {
       localPort: localPort,
     );
     if (anySrcSip != null && _looksLikeSip(anySrcSip)) {
-      _onInfo?.call('soft-esp rx sip len=${anySrcSip.length}');
-      // _onInfo?.call(
-      //   'soft-esp rx sip dump:\n${_formatSipPayloadForLog(anySrcSip)}',
-      // );
-      _packets.add(anySrcSip);
+      _emitPacket(anySrcSip, viaServerFlow: false);
       return;
     }
     final anyUdpSip = _extractAnyUdpPayload(payload);
     if (anyUdpSip != null && _looksLikeSip(anyUdpSip)) {
-      _onInfo?.call('soft-esp rx sip len=${anyUdpSip.length}');
-      // _onInfo?.call(
-      //   'soft-esp rx sip dump:\n${_formatSipPayloadForLog(anyUdpSip)}',
-      // );
-      _packets.add(anyUdpSip);
+      _emitPacket(anyUdpSip, viaServerFlow: false);
+    }
+  }
+
+  void _onClientTcpSegment(_ImsTcpSegmentMeta meta, Uint8List? payload) {
+    const tcpFlagFin = 0x01;
+    const tcpFlagSyn = 0x02;
+    const tcpFlagRst = 0x04;
+    const tcpFlagAck = 0x10;
+    if ((meta.flags & tcpFlagRst) != 0) {
+      _onInfo?.call(
+        'soft-esp tcp rx RST seq=${meta.seq} ack=${meta.ack} ${meta.srcPort}->${meta.dstPort}',
+      );
+      _tcpClientActive = false;
+      _tcpClientEstablished = false;
+      final pending = _tcpSynAckCompleter;
+      if (pending != null && !pending.isCompleted) {
+        pending.complete(false);
+      }
+      return;
+    }
+    void sendAck() {
+      final ackSeg = _buildTcpSegment(
+        src: localAddress,
+        dst: _pcscfAddress,
+        srcPort: _tcpClientLocalPort,
+        dstPort: _tcpClientRemotePort,
+        seq: _tcpClientSeqOut,
+        ack: _tcpClientAckNext,
+        flags: tcpFlagAck,
+        window: 65535,
+        options: Uint8List(0),
+        payload: Uint8List(0),
+      );
+      unawaited(
+        _sendInnerIp(
+          protocol: 6,
+          l4Payload: ackSeg,
+          protected: _tcpClientProtected,
+          onServerFlow: false,
+        ).catchError((Object _) {}),
+      );
+    }
+
+    if ((meta.flags & (tcpFlagSyn | tcpFlagAck)) == (tcpFlagSyn | tcpFlagAck)) {
+      if (!_tcpClientEstablished && meta.ack == _tcpClientSeqOut) {
+        _tcpClientAckNext = (meta.seq + 1) & 0xFFFFFFFF;
+        _tcpClientEstablished = true;
+        _onInfo?.call(
+          'soft-esp tcp rx SYN-ACK seq=${meta.seq} ack=${meta.ack} ${meta.srcPort}->${meta.dstPort}',
+        );
+        sendAck();
+        final pending = _tcpSynAckCompleter;
+        if (pending != null && !pending.isCompleted) {
+          pending.complete(true);
+        }
+      }
+      if (payload == null || payload.isEmpty) {
+        return;
+      }
+    }
+    if (!_tcpClientEstablished) {
+      return;
+    }
+    if (payload != null && payload.isNotEmpty) {
+      final diff = (meta.seq - _tcpClientAckNext).toSigned(32);
+      if (diff == 0) {
+        _tcpClientAckNext = (_tcpClientAckNext + payload.length) & 0xFFFFFFFF;
+        _emitPacket(payload, viaServerFlow: false);
+        while (true) {
+          final buffered = _tcpOooBuffer.remove(_tcpClientAckNext);
+          if (buffered == null) {
+            break;
+          }
+          _tcpClientAckNext =
+              (_tcpClientAckNext + buffered.length) & 0xFFFFFFFF;
+          _emitPacket(buffered, viaServerFlow: false);
+        }
+      } else if (diff > 0 && _tcpOooBuffer.length < 16) {
+        _tcpOooBuffer[meta.seq] = payload;
+      } else if (diff < 0) {
+        final overlapEnd = diff + payload.length;
+        if (overlapEnd > 0) {
+          final tail = Uint8List.sublistView(
+            payload,
+            payload.length - overlapEnd,
+          );
+          _tcpClientAckNext = (_tcpClientAckNext + tail.length) & 0xFFFFFFFF;
+          _emitPacket(tail, viaServerFlow: false);
+        }
+      }
+      sendAck();
+    }
+    if ((meta.flags & tcpFlagFin) != 0) {
+      _tcpClientAckNext = (_tcpClientAckNext + 1) & 0xFFFFFFFF;
+      sendAck();
+      _tcpClientActive = false;
+      _tcpClientEstablished = false;
     }
   }
 
@@ -452,7 +862,11 @@ class VowifiEpdgTunnel {
     required int portOut,
     required int portIn,
     required int peerPortIn,
+    required String authAlg,
+    required String encAlg,
     required Uint8List authKey,
+    required Uint8List encKey,
+    required bool isServerFlow,
   }) {
     if (spiIn == 0 || spiOut == 0 || authKey.isEmpty) {
       return;
@@ -463,7 +877,11 @@ class VowifiEpdgTunnel {
           candidate.portOut == portOut &&
           candidate.portIn == portIn &&
           candidate.peerPortIn == peerPortIn &&
-          _constantEquals(candidate.authKey, authKey)) {
+          candidate.authAlg == authAlg &&
+          candidate.encAlg == encAlg &&
+          candidate.isServerFlow == isServerFlow &&
+          _constantEquals(candidate.authKey, authKey) &&
+          _constantEquals(candidate.encKey, encKey)) {
         return;
       }
     }
@@ -473,30 +891,32 @@ class VowifiEpdgTunnel {
       portOut: portOut,
       portIn: portIn,
       peerPortIn: peerPortIn,
+      authAlg: authAlg,
+      encAlg: encAlg,
       authKey: Uint8List.fromList(authKey),
+      encKey: Uint8List.fromList(encKey),
+      isServerFlow: isServerFlow,
     ));
   }
 
   // ignore: unused_element -- kept for debugging the exchange
   Uint8List? _extractImsFromCandidates(Uint8List payload) {
     for (final candidate in _imsCandidates) {
-      final sip = _extractImsProtectedUdpPayload(
+      final decoded = _extractImsProtectedPayloadWithReason(
         payload,
         localAddress: localAddress,
         localPort: candidate.portIn,
         remoteAddress: _pcscfAddress,
         remotePort: candidate.peerPortIn,
         spiIn: candidate.spiIn,
+        authAlg: candidate.authAlg,
         authKey: candidate.authKey,
+        encAlg: candidate.encAlg,
+        encKey: candidate.encKey,
+        isServerFlow: candidate.isServerFlow,
       );
-      if (sip != null) {
-        _imsSpiIn = candidate.spiIn;
-        _imsSpiOut = candidate.spiOut;
-        _imsPortOut = candidate.portOut;
-        _imsPortIn = candidate.portIn;
-        _imsPeerPortIn = candidate.peerPortIn;
-        _imsAuthKey = Uint8List.fromList(candidate.authKey);
-        return sip;
+      if (decoded.payload != null) {
+        return decoded.payload;
       }
     }
     return null;
@@ -511,25 +931,22 @@ class VowifiEpdgTunnel {
       remoteAddress: _pcscfAddress,
       remotePort: _imsPeerPortIn,
       spiIn: _imsSpiIn,
+      authAlg: _imsAuthAlg,
       authKey: _imsAuthKey,
+      encAlg: _imsEncAlg,
+      encKey: _imsEncKey,
+      isServerFlow: false,
     );
     if (first.payload != null || first.meta?.tcp != null) {
-      if (first.meta?.tcp != null && first.payload != null) {
-        _onImsTcpSegment(
-          first.meta!.tcp!,
-          first.payload!.length,
-          first.meta!.spiIn,
-        );
-      }
-      return first;
-    }
-    if (!(first.reason.startsWith('spi-got=') || first.reason == 'icv')) {
       return first;
     }
     for (final candidate in _imsCandidates) {
       if (candidate.spiIn == _imsSpiIn &&
           candidate.portIn == _imsPortIn &&
           candidate.peerPortIn == _imsPeerPortIn &&
+          candidate.authAlg == _imsAuthAlg &&
+          candidate.encAlg == _imsEncAlg &&
+          !candidate.isServerFlow &&
           _constantEquals(candidate.authKey, _imsAuthKey)) {
         continue;
       }
@@ -540,25 +957,27 @@ class VowifiEpdgTunnel {
         remoteAddress: _pcscfAddress,
         remotePort: candidate.peerPortIn,
         spiIn: candidate.spiIn,
+        authAlg: candidate.authAlg,
         authKey: candidate.authKey,
+        encAlg: candidate.encAlg,
+        encKey: candidate.encKey,
+        isServerFlow: candidate.isServerFlow,
       );
       if (next.payload == null && next.meta?.tcp == null) {
         continue;
       }
-      _imsSpiIn = candidate.spiIn;
-      _imsSpiOut = candidate.spiOut;
-      _imsPortOut = candidate.portOut;
-      _imsPortIn = candidate.portIn;
-      _imsPeerPortIn = candidate.peerPortIn;
-      _imsAuthKey = Uint8List.fromList(candidate.authKey);
-      _onInfo?.call(
-        'soft-esp ims-ipsec auto-switch spi-in=0x${_imsSpiIn.toRadixString(16).padLeft(8, '0')} spi-out=0x${_imsSpiOut.toRadixString(16).padLeft(8, '0')} in=$_imsPortIn<-$_imsPeerPortIn',
-      );
-      if (next.meta?.tcp != null && next.payload != null) {
-        _onImsTcpSegment(
-          next.meta!.tcp!,
-          next.payload!.length,
-          next.meta!.spiIn,
+      if (!candidate.isServerFlow) {
+        _imsSpiIn = candidate.spiIn;
+        _imsSpiOut = candidate.spiOut;
+        _imsPortOut = candidate.portOut;
+        _imsPortIn = candidate.portIn;
+        _imsPeerPortIn = candidate.peerPortIn;
+        _imsAuthAlg = candidate.authAlg;
+        _imsEncAlg = candidate.encAlg;
+        _imsAuthKey = Uint8List.fromList(candidate.authKey);
+        _imsEncKey = Uint8List.fromList(candidate.encKey);
+        _onInfo?.call(
+          'soft-esp ims-ipsec auto-switch spi-in=0x${_imsSpiIn.toRadixString(16).padLeft(8, '0')} spi-out=0x${_imsSpiOut.toRadixString(16).padLeft(8, '0')} in=$_imsPortIn<-$_imsPeerPortIn',
         );
       }
       return next;
@@ -578,7 +997,8 @@ class VowifiEpdgTunnel {
     final ack = _imsTcpAckNext;
     final sport = _imsTcpLocalPort;
     final dport = _imsTcpPeerPort;
-    _imsTcpSeqOut += sip.length;
+    final spiOut = _imsServerSpiOut != 0 ? _imsServerSpiOut : _imsSpiOut;
+    _imsTcpSeqOut = (_imsTcpSeqOut + sip.length) & 0xFFFFFFFF;
     final tcp = _buildTcpSegment(
       src: localAddress,
       dst: _pcscfAddress,
@@ -591,10 +1011,13 @@ class VowifiEpdgTunnel {
       options: Uint8List(0),
       payload: sip,
     );
-    final gmEsp = _buildImsNullEspPacket(
-      spi: _imsSpiOut,
-      seq: _nextImsSeq(_imsSpiOut),
+    final gmEsp = _buildImsEspPacket(
+      spi: spiOut,
+      seq: _nextImsSeq(spiOut),
+      authAlg: _imsAuthAlg,
       authKey: _imsAuthKey,
+      encAlg: _imsEncAlg,
+      encKey: _imsEncKey,
       nextHeader: 6,
       payload: tcp,
     );
@@ -630,20 +1053,20 @@ class VowifiEpdgTunnel {
         _imsTcpPeerPort = meta.srcPort;
         _imsTcpLocalPort = meta.dstPort;
         _imsTcpSeqOut = _randomU32();
-        _imsTcpAckNext = meta.seq + 1;
+        _imsTcpAckNext = (meta.seq + 1) & 0xFFFFFFFF;
         _imsTcpSynSent = false;
         _imsTcpSynInSeq = meta.seq;
         _imsTcpSynRetries = 0;
       } else if (_imsTcpSynInSeq == 0) {
         _imsTcpSynInSeq = meta.seq;
         _imsTcpSynRetries = 0;
-        final nextAck = meta.seq + 1;
-        if (nextAck > _imsTcpAckNext || _imsTcpAckNext == 0) {
+        final nextAck = (meta.seq + 1) & 0xFFFFFFFF;
+        if ((nextAck - _imsTcpAckNext).toSigned(32) > 0 || _imsTcpAckNext == 0) {
           _imsTcpAckNext = nextAck;
         }
       } else {
-        final nextAck = meta.seq + 1;
-        if (nextAck > _imsTcpAckNext || _imsTcpAckNext == 0) {
+        final nextAck = (meta.seq + 1) & 0xFFFFFFFF;
+        if ((nextAck - _imsTcpAckNext).toSigned(32) > 0 || _imsTcpAckNext == 0) {
           _imsTcpAckNext = nextAck;
         }
         if (meta.seq == _imsTcpSynInSeq && !_imsTcpEstablished) {
@@ -654,11 +1077,13 @@ class VowifiEpdgTunnel {
         }
       }
       sendFlags = tcpFlagSyn | tcpFlagAck;
-      sendSeq = _imsTcpSynSent ? _imsTcpSeqOut - 1 : _imsTcpSeqOut;
+      sendSeq = _imsTcpSynSent
+          ? (_imsTcpSeqOut - 1) & 0xFFFFFFFF
+          : _imsTcpSeqOut;
       sendAck = _imsTcpAckNext;
       sendOpts = _buildSynAckOptions(meta, _imsTcpSynRetries);
       if (!_imsTcpSynSent) {
-        _imsTcpSeqOut++;
+        _imsTcpSeqOut = (_imsTcpSeqOut + 1) & 0xFFFFFFFF;
         _imsTcpSynSent = true;
       }
       synRetry = _imsTcpSynRetries;
@@ -669,8 +1094,8 @@ class VowifiEpdgTunnel {
         meta.dstPort == _imsTcpLocalPort) {
       if (meta.ack == _imsTcpSeqOut) {
         _imsTcpEstablished = true;
-        final next = meta.seq + 1;
-        if (next > _imsTcpAckNext) {
+        final next = (meta.seq + 1) & 0xFFFFFFFF;
+        if ((next - _imsTcpAckNext).toSigned(32) > 0) {
           _imsTcpAckNext = next;
         }
         sendFlags = tcpFlagAck;
@@ -690,8 +1115,8 @@ class VowifiEpdgTunnel {
         advance++;
       }
       if (advance > 0) {
-        final next = meta.seq + advance;
-        if (next > _imsTcpAckNext) {
+        final next = (meta.seq + advance) & 0xFFFFFFFF;
+        if ((next - _imsTcpAckNext).toSigned(32) > 0) {
           _imsTcpAckNext = next;
         }
         sendFlags = tcpFlagAck;
@@ -772,10 +1197,13 @@ class VowifiEpdgTunnel {
       options: options,
       payload: Uint8List(0),
     );
-    final gmEsp = _buildImsNullEspPacket(
+    final gmEsp = _buildImsEspPacket(
       spi: spiOut,
       seq: _nextImsSeq(spiOut),
+      authAlg: _imsAuthAlg,
       authKey: authKey,
+      encAlg: _imsEncAlg,
+      encKey: _imsEncKey,
       nextHeader: 6,
       payload: tcp,
     );
@@ -1308,7 +1736,10 @@ Future<_AuthState> _continueIkeAuth({
   final idi = _buildRootNai(config);
   final childSpiI = _randomU32();
   var messageId = 1;
-  // TS 24.302 7.2.2: include DEVICE_IDENTITY only after the ePDG requests it.
+  // TS 24.302 7.2.2: the UE includes DEVICE_IDENTITY only in the IKE_AUTH
+  // response to an ePDG that asked for it. Sending it unsolicited makes ePDGs
+  // that parse the notify reject or silently drop the first IKE_AUTH, which
+  // shows up as an IKE_AUTH timeout before any EAP-AKA exchange.
   var deviceIdentityRequested = false;
   List<_Payload> pendingDeviceIdentity() => deviceIdentityRequested
       ? <_Payload>[
@@ -2086,7 +2517,10 @@ Uint8List _buildEncryptedRequest({
     raw,
   ).sublist(0, algs.integLength);
   // The non-ESP marker is added by _sendDatagram()/_IkeDatagramCodec.frame for
-  // IKE messages over NAT-T; prepending it here would duplicate the 4 zero bytes.
+  // every IKE message once NAT-T is in use. Prepending it here as well put two
+  // markers (8 zero bytes) in front of the IKE header, so the ePDG stripped one
+  // and then parsed an all-zero initiator SPI, discarding the message without a
+  // reply. That is why the attach died on the first IKE_AUTH with a timeout.
   return Uint8List.fromList(<int>[...raw, ...icv]);
 }
 
@@ -2524,27 +2958,6 @@ Future<void> _sendDatagram(
   socket.send(payload, address, port);
 }
 
-Uint8List _buildIpUdp({
-  required InternetAddress src,
-  required InternetAddress dst,
-  required int srcPort,
-  required int dstPort,
-  required Uint8List payload,
-}) {
-  return _buildIpPacket(
-    src: src,
-    dst: dst,
-    protocol: 17,
-    payload: _buildUdpDatagram(
-      src: src,
-      dst: dst,
-      srcPort: srcPort,
-      dstPort: dstPort,
-      payload: payload,
-    ),
-  );
-}
-
 Uint8List? _extractUdpPayload(
   Uint8List packet, {
   required InternetAddress localAddress,
@@ -2673,80 +3086,82 @@ int _udpChecksum(
   return checksum == 0 ? 0xFFFF : checksum;
 }
 
-Uint8List _buildImsNullEspPacket({
+String _normalizeImsAuthAlg(String alg) {
+  switch (alg.trim().toLowerCase()) {
+    case 'hmac-sha-1-96':
+    case 'hmac_sha_1_96':
+    case 'hmac-sha1-96':
+    case 'sha1':
+      return 'sha1';
+    default:
+      return 'md5';
+  }
+}
+
+String _normalizeImsEncAlg(String ealg) {
+  switch (ealg.trim().toLowerCase()) {
+    case 'aes-cbc':
+    case 'aes_cbc':
+      return 'aes-cbc';
+    default:
+      return 'null';
+  }
+}
+
+Uint8List _deriveImsAuthKey(String authAlg, Uint8List ik) {
+  if (authAlg == 'sha1') {
+    final out = Uint8List(20);
+    final len = min(16, ik.length);
+    out.setRange(0, len, ik);
+    return out;
+  }
+  final out = Uint8List(16);
+  final len = min(16, ik.length);
+  out.setRange(0, len, ik);
+  return out;
+}
+
+Uint8List _deriveImsEncKey(String encAlg, Uint8List ck) {
+  if (encAlg == 'aes-cbc' && ck.length >= 16) {
+    return Uint8List.fromList(ck.sublist(0, 16));
+  }
+  return Uint8List(0);
+}
+
+Uint8List _buildImsEspPacket({
   required int spi,
   required int seq,
+  required String authAlg,
   required Uint8List authKey,
+  required String encAlg,
+  required Uint8List encKey,
   required int nextHeader,
   required Uint8List payload,
 }) {
-  final padLength = (4 - ((payload.length + 2) % 4)) % 4;
+  final isAes = encAlg == 'aes-cbc';
+  final blockSize = isAes ? 16 : 4;
+  final padLength = (blockSize - ((payload.length + 2) % blockSize)) % blockSize;
   final plain = BytesBuilder(copy: false)
     ..add(payload)
     ..add(List<int>.generate(padLength, (index) => index + 1))
     ..addByte(padLength)
     ..addByte(nextHeader);
+  final plainBytes = plain.takeBytes();
   final esp = BytesBuilder(copy: false)
     ..add(_u32(spi))
-    ..add(_u32(seq))
-    ..add(plain.takeBytes());
+    ..add(_u32(seq));
+  if (isAes) {
+    final iv = _randomBytes(16);
+    final ciphertext = _cbcCrypt(true, encKey, iv, plainBytes);
+    esp
+      ..add(iv)
+      ..add(ciphertext);
+  } else {
+    esp.add(plainBytes);
+  }
   final raw = esp.takeBytes();
-  final icv = _hmac('md5', authKey, raw).sublist(0, 12);
+  final icv = _hmac(authAlg, authKey, raw).sublist(0, 12);
   return Uint8List.fromList(<int>[...raw, ...icv]);
-}
-
-Uint8List? _extractImsProtectedUdpPayload(
-  Uint8List packet, {
-  required InternetAddress localAddress,
-  required int localPort,
-  required InternetAddress remoteAddress,
-  required int remotePort,
-  required int spiIn,
-  required Uint8List authKey,
-}) {
-  final parsed = _parseIpPacket(packet);
-  if (parsed == null || parsed.protocol != 50 || parsed.l4.length < 20) {
-    return null;
-  }
-  if (!_constantEquals(parsed.dst.rawAddress, localAddress.rawAddress)) {
-    return null;
-  }
-  if (!_constantEquals(parsed.src.rawAddress, remoteAddress.rawAddress)) {
-    return null;
-  }
-  final esp = parsed.l4;
-  if (esp.length < 22 || _readU32(esp, 0) != spiIn) {
-    return null;
-  }
-  final body = esp.sublist(0, esp.length - 12);
-  final gotIcv = esp.sublist(esp.length - 12);
-  final wantIcv = _hmac('md5', authKey, body).sublist(0, 12);
-  if (!_constantEquals(gotIcv, wantIcv)) {
-    return null;
-  }
-  final clear = body.sublist(8);
-  if (clear.length < 2) {
-    return null;
-  }
-  final padLength = clear[clear.length - 2];
-  final nextHeader = clear.last;
-  if (nextHeader != 17 || padLength + 2 > clear.length) {
-    return null;
-  }
-  final udp = clear.sublist(0, clear.length - padLength - 2);
-  if (udp.length < 8) {
-    return null;
-  }
-  final srcPort = _readU16(udp, 0);
-  final dstPort = _readU16(udp, 2);
-  if (dstPort != localPort || srcPort != remotePort) {
-    return null;
-  }
-  final udpLength = _readU16(udp, 4);
-  if (udpLength < 8 || udpLength > udp.length) {
-    return null;
-  }
-  return udp.sublist(8, udpLength);
 }
 
 ({Uint8List? payload, _ImsProtectedMeta? meta, String reason})
@@ -2757,7 +3172,11 @@ _extractImsProtectedPayloadWithReason(
   required InternetAddress? remoteAddress,
   required int remotePort,
   required int spiIn,
+  required String authAlg,
   required Uint8List authKey,
+  required String encAlg,
+  required Uint8List encKey,
+  required bool isServerFlow,
 }) {
   final parsed = _parseIpPacket(packet);
   if (parsed == null || parsed.protocol != 50 || parsed.l4.length < 20) {
@@ -2771,7 +3190,9 @@ _extractImsProtectedPayloadWithReason(
     return (payload: null, meta: null, reason: 'src');
   }
   final esp = parsed.l4;
-  if (esp.length < 22) {
+  final isAes = encAlg == 'aes-cbc';
+  final minLen = isAes ? 8 + 16 + 16 + 12 : 22;
+  if (esp.length < minLen) {
     return (payload: null, meta: null, reason: 'esp-short');
   }
   final gotSpi = _readU32(esp, 0);
@@ -2785,11 +3206,21 @@ _extractImsProtectedPayloadWithReason(
   }
   final body = esp.sublist(0, esp.length - 12);
   final gotIcv = esp.sublist(esp.length - 12);
-  final wantIcv = _hmac('md5', authKey, body).sublist(0, 12);
+  final wantIcv = _hmac(authAlg, authKey, body).sublist(0, 12);
   if (!_constantEquals(gotIcv, wantIcv)) {
     return (payload: null, meta: null, reason: 'icv');
   }
-  final clear = body.sublist(8);
+  final Uint8List clear;
+  if (isAes) {
+    final iv = body.sublist(8, 24);
+    final ciphertext = body.sublist(24);
+    if (ciphertext.isEmpty || ciphertext.length % 16 != 0) {
+      return (payload: null, meta: null, reason: 'aes-len');
+    }
+    clear = _cbcCrypt(false, encKey, iv, ciphertext);
+  } else {
+    clear = body.sublist(8);
+  }
   if (clear.length < 2) {
     return (payload: null, meta: null, reason: 'clear-short');
   }
@@ -2820,14 +3251,18 @@ _extractImsProtectedPayloadWithReason(
       }
       return (
         payload: inner.sublist(8, udpLength),
-        meta: _ImsProtectedMeta(spiIn: spiIn),
+        meta: _ImsProtectedMeta(spiIn: spiIn, isServerFlow: isServerFlow),
         reason: '',
       );
     case 6:
       final tcp = _extractSipFromTcpSegment(inner, localPort: localPort);
       return (
         payload: tcp.payload,
-        meta: _ImsProtectedMeta(tcp: tcp.meta, spiIn: spiIn),
+        meta: _ImsProtectedMeta(
+          tcp: tcp.meta,
+          spiIn: spiIn,
+          isServerFlow: isServerFlow,
+        ),
         reason: tcp.reason,
       );
     default:
@@ -2903,13 +3338,13 @@ _extractSipFromTcpSegment(Uint8List tcp, {required int localPort}) {
   if (dstPort != localPort) {
     return (
       payload: null,
-      meta: meta,
+      meta: null,
       reason: 'tcp-dport=$dstPort-want=$localPort',
     );
   }
   final headerLength = ((tcp[12] >> 4) & 0xF) * 4;
   if (headerLength < 20 || headerLength > tcp.length) {
-    return (payload: null, meta: meta, reason: 'tcp-hlen');
+    return (payload: null, meta: null, reason: 'tcp-hlen');
   }
   if (headerLength > 20) {
     var i = 20;
@@ -3111,10 +3546,15 @@ class _ParsedIpPacket {
 }
 
 class _ImsProtectedMeta {
-  const _ImsProtectedMeta({required this.spiIn, this.tcp});
+  const _ImsProtectedMeta({
+    required this.spiIn,
+    this.tcp,
+    this.isServerFlow = false,
+  });
 
   final int spiIn;
   final _ImsTcpSegmentMeta? tcp;
+  final bool isServerFlow;
 }
 
 class _ImsTcpSegmentMeta {

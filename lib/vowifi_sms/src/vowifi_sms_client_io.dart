@@ -37,7 +37,7 @@ class VowifiSmsClient {
   Stream<VowifiSmsEvent> get events => _events.stream;
 
   _SipConnection? _connection;
-  StreamSubscription<Uint8List>? _socketSubscription;
+  StreamSubscription<Object?>? _socketSubscription;
   BytesBuilder _buffer = BytesBuilder(copy: false);
   Completer<_SipMessage>? _pendingResponse;
   _SipMessage? _pendingRequest;
@@ -47,17 +47,21 @@ class VowifiSmsClient {
   int _cseq = 1;
   int _smsMr = 0;
   final String _fromTag = _randomToken(10);
-  final String _registerCallId = _randomToken(16);
+  String _registerCallId = _randomToken(16);
   final String _localToTag = _randomToken(8);
-  final int _secSpiC = _randomU32();
-  final int _secSpiS = _randomU32();
+  late final int _secSpiC = _randomNonZeroU32();
+  late final int _secSpiS = _randomNonZeroU32(exclude: _secSpiC);
   int _secPortC = 0;
   int _secPortS = 0;
+  bool _useSecAgree = true;
   String _securityVerify = '';
   int _srvSpiC = 0;
   int _srvSpiS = 0;
   int _srvPortC = 0;
   int _srvPortS = 0;
+  String _srvAlg = 'hmac-sha-1-96';
+  String _srvEalg = 'null';
+  bool _activeInboundViaServerFlow = false;
   String _imsPreferredProfile = '';
   String _imsPreferredKey = '';
   VowifiAkaResponse? _lastDigestAka;
@@ -107,18 +111,51 @@ class VowifiSmsClient {
     _emitState(VowifiSmsConnectionState.connecting, info: 'Connecting');
     try {
       _connection = await _openConnection();
-      _socketSubscription = _connection!.listen(
-        _onData,
-        onDone: _handleSocketDone,
-        onError: _handleSocketError,
-        cancelOnError: false,
-      );
-      _secPortC = _connection!.localPort;
-      _secPortS = _connection!.localPort;
+      final conn = _connection!;
+      if (conn is _TunnelSipConnection) {
+        final tcpOk = await conn.tunnel.connectTcp(
+          remotePort: 5060,
+          innerIpsec: false,
+          timeout: const Duration(milliseconds: 2500),
+        );
+        if (tcpOk) {
+          conn.useTcp = true;
+          _log('SIP transport: TCP ${conn.remoteHost}:5060');
+        } else {
+          _log('TCP 5060 unreachable/timeout; falling back to UDP');
+        }
+        _socketSubscription = conn.tunnel.packetEvents.listen(
+          (event) {
+            _activeInboundViaServerFlow = event.viaServerFlow;
+            try {
+              _onData(event.data);
+            } finally {
+              _activeInboundViaServerFlow = false;
+            }
+          },
+          onDone: _handleSocketDone,
+          onError: _handleSocketError,
+          cancelOnError: false,
+        );
+        _secPortC = conn.tunnel.localPort;
+        _secPortS = conn.tunnel.localServerPort;
+      } else {
+        _socketSubscription = conn.listen(
+          _onData,
+          onDone: _handleSocketDone,
+          onError: _handleSocketError,
+          cancelOnError: false,
+        );
+        _secPortC = conn.localPort;
+        _secPortS = conn.localPort + 1;
+      }
+      if (conn.localHost.isNotEmpty) {
+        _registerCallId = '${_randomToken(16)}@${conn.localHost}';
+      }
       _emitState(
         VowifiSmsConnectionState.connected,
         info:
-            'Connected to ${_connection!.remoteHost}:${_connection!.remotePort}',
+            'Connected to ${conn.remoteHost}:${conn.remotePort} (${conn.sipTransport})',
       );
 
       await _performRegister();
@@ -156,6 +193,14 @@ class VowifiSmsClient {
     _pendingResponse = null;
     _pendingRequest = null;
     _serviceRoutes = const [];
+    _securityVerify = '';
+    _useSecAgree = true;
+    _srvSpiC = 0;
+    _srvSpiS = 0;
+    _srvPortC = 0;
+    _srvPortS = 0;
+    _srvAlg = 'hmac-sha-1-96';
+    _srvEalg = 'null';
     _registrationExpires = null;
     _registeredDuration = null;
     _digest.clear();
@@ -166,10 +211,29 @@ class VowifiSmsClient {
     _emitState(VowifiSmsConnectionState.disconnected, info: 'Disconnected');
   }
 
+  Future<void> _ensureTransportReady() async {
+    final conn = _connection;
+    if (conn is! _TunnelSipConnection ||
+        !conn.useTcp ||
+        conn.tunnel.isTcpConnected) {
+      return;
+    }
+    final reconnected = await conn.tunnel.connectTcp(
+      remotePort: conn.remotePort,
+      innerIpsec: _securityVerify.isNotEmpty,
+      timeout: const Duration(seconds: 3),
+    );
+    if (!reconnected) {
+      _log('TCP reconnect failed; falling back to UDP');
+      conn.useTcp = false;
+    }
+  }
+
   Future<void> sendTextSms(String to, String text) async {
     if (_state != VowifiSmsConnectionState.registered) {
       throw StateError('Not registered');
     }
+    await _ensureTransportReady();
     _smsReportQueue.clear();
     _smsReportNotifier = null;
     final rpdu = SmsCodec.encodeSubmitRpdu(
@@ -268,17 +332,27 @@ class VowifiSmsClient {
   }
 
   Future<void> _performRegister() async {
+    await _ensureTransportReady();
     _log(
       'trying REGISTER via P-CSCF ${_connection!.remoteHost}:${_connection!.remotePort}',
     );
     final step1 = _buildRegister();
-    // _log('DEBUG REGISTER size: ${step1.length} bytes');
-    // _logRequest('REGISTER step1 send', step1);
+    _logRequest('REGISTER step1 send', step1);
     var response = await _sendRequestAwaitResponse(step1);
-    _log('REGISTER step1 status=${response.startLine}');
+    _logVisible('REGISTER step1 status=${response.startLine}');
     var authRound = 0;
     var expiryRetried = false;
+    var secAgreeRetried = false;
     while (true) {
+      if (response.statusCode == 420 && !secAgreeRetried && _useSecAgree) {
+        _useSecAgree = false;
+        secAgreeRetried = true;
+        _log(
+          'P-CSCF rejected sec-agree (${response.startLine}); retrying plain tunnel SIP',
+        );
+        response = await _sendRequestAwaitResponse(_buildRegister());
+        continue;
+      }
       if (response.statusCode == 423 && !expiryRetried) {
         final minimum = int.tryParse(response.header('min-expires'));
         if (minimum == null || minimum <= 0 || minimum > 0x7fffffff) {
@@ -293,44 +367,105 @@ class VowifiSmsClient {
       }
       if (!_isDigestChallenge(response) || authRound >= 3) break;
       _log('REGISTER authentication challenge round=${authRound + 1}');
-      final securityServer = response.header('security-server');
-      if (securityServer.isNotEmpty) {
-        _applySecurityServerSelection(securityServer);
-      }
-      final authHeader = await _authorizationHeader(
+      final securityServer = (response.headers['security-server'] ??
+              const <String>[])
+          .map((value) => value.trim())
+          .where((value) => value.isNotEmpty)
+          .join(', ');
+      final authHeaderRaw = await _authorizationHeader(
         method: 'REGISTER',
         uri: 'sip:${config.requestRealm}',
         rawHeader: _challengeHeader(response),
       );
-      final step2 = _buildRegister(
-        authHeaderName: response.statusCode == 407
-            ? 'Proxy-Authorization'
-            : 'Authorization',
-        authHeaderValue: authHeader,
-      );
-      // _log('REGISTER step2 authz: $authHeader');
-      // _logRequest('REGISTER step2 send round=0', step2);
+      final isResync =
+          _lastDigestAka != null && _lastDigestAka!.auts.isNotEmpty;
       final connection = _connection;
-      if (connection is _TunnelSipConnection &&
+      final hasNewSecurityServer =
+          !isResync && securityServer.isNotEmpty && _useSecAgree;
+      if (hasNewSecurityServer) {
+        _applySecurityServerSelection(securityServer);
+      }
+      var authHeader = authHeaderRaw;
+      if (!isResync &&
+          _securityVerify.isNotEmpty &&
+          !authHeader.toLowerCase().contains('integrity-protected=')) {
+        authHeader = '$authHeader, integrity-protected=yes';
+      }
+      final authHeaderName = response.statusCode == 407
+          ? 'Proxy-Authorization'
+          : 'Authorization';
+      List<int> buildStep2() {
+        final req = _buildRegister(
+          authHeaderName: authHeaderName,
+          authHeaderValue: authHeader,
+        );
+        _logRequest('REGISTER step2 send round=$authRound', req);
+        return req;
+      }
+
+      if (hasNewSecurityServer &&
+          connection is _TunnelSipConnection &&
           _lastDigestAka != null &&
-          _lastDigestAka!.auts.isEmpty &&
           _lastDigestAka!.ik.isNotEmpty &&
           _lastDigestAka!.ck.isNotEmpty) {
-        response = await _sendAuthWithImsFallback(
-          connection,
-          step2,
-          _lastDigestAka!.ik,
-          _lastDigestAka!.ck,
-        );
+        final ik = Uint8List.fromList(_lastDigestAka!.ik);
+        final ck = Uint8List.fromList(_lastDigestAka!.ck);
+        if (connection.useTcp) {
+          final targetPort = _srvPortS > 0 ? _srvPortS : 5060;
+          connection.tunnel.configureImsIpSec(
+            spiIn: _secSpiC,
+            spiOut: _srvSpiS,
+            portC: _secPortC,
+            portIn: _secPortC,
+            peerPortIn: targetPort,
+            ik: ik,
+            ck: ck,
+            alg: _srvAlg,
+            ealg: _srvEalg,
+            serverSpiIn: _secSpiS,
+            serverSpiOut: _srvSpiC,
+            portS: _secPortS,
+            peerServerPortC: _srvPortC > 0 ? _srvPortC : 5060,
+          );
+          await connection.tunnel.closeTcp();
+          _buffer = BytesBuilder(copy: false);
+          final protTcpOk = await connection.tunnel.connectTcp(
+            remotePort: targetPort,
+            innerIpsec: true,
+            timeout: const Duration(seconds: 4),
+          );
+          if (protTcpOk) {
+            _log(
+              'inner IPsec TCP established to ${connection.remoteHost}:$targetPort',
+            );
+            response = await _sendRequestAwaitResponse(buildStep2());
+          } else {
+            _log('inner IPsec TCP failed; falling back to inner IPsec UDP');
+            connection.useTcp = false;
+            response = await _sendAuthWithImsFallback(
+              connection,
+              buildStep2(),
+              ik,
+              ck,
+            );
+          }
+        } else {
+          response = await _sendAuthWithImsFallback(
+            connection,
+            buildStep2(),
+            ik,
+            ck,
+          );
+        }
       } else {
-        response = await _sendRequestAwaitResponse(step2);
+        response = await _sendRequestAwaitResponse(buildStep2());
       }
-      _log('REGISTER step2 status round=$authRound: ${response.startLine}');
+      _logVisible('REGISTER step2 status round=$authRound: ${response.startLine}');
       authRound++;
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      _log(
+      _logVisible(
         'REGISTER rejected status=${response.startLine} require="${response.header('require')}" proxy-require="${response.header('proxy-require')}" unsupported="${response.header('unsupported')}" warning="${response.header('warning')}"',
       );
       _serviceRoutes = const [];
@@ -540,6 +675,7 @@ class VowifiSmsClient {
         }
         break;
       case 'OPTIONS':
+      case 'NOTIFY':
         _sendResponse(message, 200, 'OK');
         break;
       default:
@@ -567,14 +703,20 @@ class VowifiSmsClient {
       '',
     ];
     _log('SIP response tx: SIP/2.0 $statusCode $reason for ${request.method}');
-    _sendUntracked(Uint8List.fromList(ascii.encode(lines.join('\r\n'))));
+    _sendUntracked(
+      Uint8List.fromList(ascii.encode(lines.join('\r\n'))),
+      viaServerFlow: _activeInboundViaServerFlow,
+    );
   }
 
-  void _sendUntracked(Uint8List data) {
+  void _sendUntracked(Uint8List data, {bool viaServerFlow = false}) {
     final connection = _connection;
     if (connection == null) return;
+    final sendFuture = (viaServerFlow && connection is _TunnelSipConnection)
+        ? connection.tunnel.sendOnServerFlow(data)
+        : connection.send(data);
     unawaited(
-      connection.send(data).catchError((Object error, StackTrace stack) {
+      sendFuture.catchError((Object error, StackTrace stack) {
         if (identical(connection, _connection)) {
           _handleSocketError(error, stack);
         }
@@ -656,8 +798,10 @@ class VowifiSmsClient {
     final endpoint = _connection!;
     final viaTransport = endpoint.sipTransport;
     final initial = authHeaderName == null || authHeaderValue == null;
-    final viaPort = _secPortS > 0 ? _secPortS : endpoint.localPort;
-    final contact = _registerContact(endpoint, viaPort);
+    final viaPort = _secPortC > 0 ? _secPortC : endpoint.localPort;
+    final contactPort =
+        (_useSecAgree && _secPortS > 0) ? _secPortS : viaPort;
+    final contact = _registerContact(endpoint, contactPort);
     final sentBy = _sipHostPort(endpoint.localHost, viaPort);
     final headers = <List<String>>[
       [
@@ -669,15 +813,20 @@ class VowifiSmsClient {
       ['To', '<${_identityUri()}>'],
       ['Call-ID', _registerCallId],
       ['CSeq', '${_cseq++} REGISTER'],
-      ['Require', 'sec-agree'],
-      ['Proxy-Require', 'sec-agree'],
+      if (_useSecAgree) ...<List<String>>[
+        ['Require', 'sec-agree'],
+        ['Proxy-Require', 'sec-agree'],
+      ],
       ['Contact', contact],
       ['Expires', (_registrationExpires ?? config.registerExpires).toString()],
-      ['Supported', 'outbound, path, gruu'],
-      ['P-Visited-Network-ID', '"${config.domain}"'],
-      ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=ffffffffffff'],
+      [
+        'Allow',
+        'INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, NOTIFY, OPTIONS',
+      ],
+      ['Supported', _useSecAgree ? 'path, sec-agree' : 'path'],
+      ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=000000000000'],
       ['User-Agent', _iphoneUserAgent],
-      ['Security-Client', _securityClient()],
+      if (_useSecAgree) ['Security-Client', _securityClient()],
     ];
     if (_securityVerify.isNotEmpty) {
       headers.add(['Security-Verify', _securityVerify]);
@@ -706,6 +855,9 @@ class VowifiSmsClient {
     final endpoint = _connection!;
     final viaTransport = endpoint.sipTransport;
     final sentBy = _sipHostPort(endpoint.localHost, endpoint.localPort);
+    final contactPort =
+        (_useSecAgree && _secPortS > 0) ? _secPortS : endpoint.localPort;
+    final routeTransport = viaTransport == 'TCP' ? ';transport=tcp' : '';
     final headers = <List<String>>[
       [
         'Via',
@@ -714,37 +866,42 @@ class VowifiSmsClient {
       ['Max-Forwards', '70'],
       ['From', '<${_identityUri()}>;tag=$_fromTag'],
       ['To', '<$toUri>'],
-      ['Call-ID', _randomToken(16)],
+      ['Call-ID', '${_randomToken(16)}@${endpoint.localHost}'],
       ['CSeq', '${_cseq++} MESSAGE'],
-      ['Contact', _registerContact(endpoint, endpoint.localPort)],
+      ['Contact', _registerContact(endpoint, contactPort)],
       ['P-Preferred-Identity', '<${_identityUri()}>'],
-      ['Require', 'sec-agree'],
-      ['Proxy-Require', 'sec-agree'],
+      if (_useSecAgree) ...<List<String>>[
+        ['Require', 'sec-agree'],
+        ['Proxy-Require', 'sec-agree'],
+      ],
+      if (endpoint is _TunnelSipConnection)
+        ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=000000000000'],
       ['User-Agent', _iphoneUserAgent],
       ['Content-Type', contentType],
+      if (endpoint is _TunnelSipConnection)
+        [
+          'Route',
+          '<sip:${_sipUriHost(endpoint.remoteHost)}:${endpoint.remotePort}$routeTransport;lr>',
+        ],
       for (final route in _serviceRoutes) ['Route', route],
     ];
     if (contentType.contains('application/vnd.3gpp.sms')) {
       headers.addAll(<List<String>>[
         ['Content-Transfer-Encoding', 'binary'],
-        ['P-Asserted-Identity', '<${_identityUri()}>'],
-        [
-          'Supported',
-          _securityVerify.isNotEmpty
-              ? 'path, gruu, sec-agree'
-              : 'path, gruu, sec-agree',
-        ],
+        ['Supported', _useSecAgree ? 'path, gruu, sec-agree' : 'path, gruu'],
         ['Allow', 'MESSAGE'],
-        ['Accept-Contact', '*;+g.3gpp.smsip;require;explicit'],
+        ['Accept-Contact', '*;+g.3gpp.smsip'],
         ['Request-Disposition', 'no-fork'],
       ]);
     }
-    final securityClient = _securityClient();
-    if (securityClient.isNotEmpty) {
-      headers.add(['Security-Client', securityClient]);
-    }
-    if (_securityVerify.isNotEmpty) {
-      headers.add(['Security-Verify', _securityVerify]);
+    if (_useSecAgree) {
+      final securityClient = _securityClient();
+      if (securityClient.isNotEmpty) {
+        headers.add(['Security-Client', securityClient]);
+      }
+      if (_securityVerify.isNotEmpty) {
+        headers.add(['Security-Verify', _securityVerify]);
+      }
     }
     if (authHeaderName != null && authHeaderValue != null) {
       headers.add([authHeaderName, authHeaderValue]);
@@ -849,14 +1006,26 @@ class VowifiSmsClient {
         _challengeHeader(message).isNotEmpty;
   }
 
+  /// Formats a 14..16 digit IMEI/IMEISV into RFC 7254 `TAC-SNR-spare` form.
+  static String _formatGsmaImeiUrn(String raw) {
+    final digits = raw.replaceAll(RegExp(r'\D'), '');
+    if (digits.length < 14) {
+      return raw.trim();
+    }
+    final tac = digits.substring(0, 8);
+    final snr = digits.substring(8, 14);
+    return '$tac-$snr-0';
+  }
+
   String _registerContact(_SipConnection endpoint, int port) {
     final configuredIdentity = config.deviceIdentity.trim();
     final deviceIdentity = configuredIdentity.isEmpty
         ? _defaultDeviceIdentity
         : configuredIdentity;
-    final instance = '<urn:gsma:imei:$deviceIdentity>';
+    final instance = '<urn:gsma:imei:${_formatGsmaImeiUrn(deviceIdentity)}>';
     final host = _sipUriHost(endpoint.localHost);
-    return '<sip:${config.username}@$host:$port;transport=${endpoint.sipTransport.toLowerCase()}>;+g.3gpp.smsip;reg-id=1;ob;+sip.instance="$instance"';
+    final expires = _registrationExpires ?? config.registerExpires;
+    return '<sip:${config.username}@$host:$port;transport=${endpoint.sipTransport.toLowerCase()}>;+g.3gpp.smsip;+sip.instance="$instance";expires=$expires';
   }
 
   String _firstNonEmpty(String a, String b) {
@@ -869,26 +1038,73 @@ class VowifiSmsClient {
 
   String _securityClient() {
     final portC = _secPortC > 0 ? _secPortC : (_connection?.localPort ?? 0);
-    final portS = _secPortS > 0 ? _secPortS : (_connection?.localPort ?? 0);
-    return 'ipsec-3gpp;alg=hmac-md5-96;ealg=null;mod=trans;port-c=$portC;port-s=$portS;prot=esp;spi-c=$_secSpiC;spi-s=$_secSpiS';
+    final portS = _secPortS > 0 ? _secPortS : (portC + 1);
+    String mech(String alg, String ealg) =>
+        'ipsec-3gpp; alg=$alg; ealg=$ealg; prot=esp; mod=trans'
+        '; spi-c=$_secSpiC; spi-s=$_secSpiS; port-c=$portC; port-s=$portS';
+    return '${mech('hmac-sha-1-96', 'aes-cbc')}, '
+        '${mech('hmac-sha-1-96', 'null')}, '
+        '${mech('hmac-md5-96', 'aes-cbc')}, '
+        '${mech('hmac-md5-96', 'null')}';
   }
 
   String _initialRegisterAuthorization() {
     final privateIdentity = config.privateIdentity.trim().isNotEmpty
         ? config.privateIdentity.trim()
         : '${config.username}@${config.requestRealm}';
-    return 'Digest uri="sip:${config.requestRealm}",username="$privateIdentity",response="",realm="${config.requestRealm}",nonce="",algorithm=AKAv1-MD5';
+    return 'Digest username="$privateIdentity", realm="${config.requestRealm}", nonce="", uri="sip:${config.requestRealm}", response=""';
   }
 
   void _applySecurityServerSelection(String header) {
     _securityVerify = header.trim();
-    final fields = _parseParameterHeader(header);
-    _srvSpiC = int.tryParse(fields['spi-c'] ?? '') ?? 0;
-    _srvSpiS = int.tryParse(fields['spi-s'] ?? '') ?? 0;
-    _srvPortC = int.tryParse(fields['port-c'] ?? '') ?? 0;
-    _srvPortS = int.tryParse(fields['port-s'] ?? '') ?? 0;
+    final offers = splitSipHeaderValues(header);
+    Map<String, String>? bestFields;
+    double bestQ = -1;
+    int bestPref = -1;
+    for (final offer in offers) {
+      final fields = _parseParameterHeader(offer);
+      final mech = offer.split(';').first.trim().toLowerCase();
+      if (!mech.startsWith('ipsec-3gpp')) {
+        continue;
+      }
+      final prot = (fields['prot'] ?? 'esp').toLowerCase();
+      final mod = (fields['mod'] ?? 'trans').toLowerCase();
+      if (prot != 'esp' || mod != 'trans') {
+        continue;
+      }
+      final alg = (fields['alg'] ?? 'hmac-md5-96').toLowerCase();
+      final ealg = (fields['ealg'] ?? 'null').toLowerCase();
+      if (alg != 'hmac-sha-1-96' && alg != 'hmac-md5-96') {
+        continue;
+      }
+      if (ealg != 'aes-cbc' && ealg != 'null') {
+        continue;
+      }
+      final spiC = int.tryParse(fields['spi-c'] ?? '') ?? 0;
+      final spiS = int.tryParse(fields['spi-s'] ?? '') ?? 0;
+      if (spiC <= 0 || spiS <= 0) {
+        continue;
+      }
+      final q = double.tryParse(fields['q'] ?? '') ?? 0.0;
+      final pref =
+          (ealg == 'aes-cbc' ? 2 : 1) + (alg == 'hmac-sha-1-96' ? 4 : 0);
+      if (bestFields == null ||
+          q > bestQ ||
+          (q == bestQ && pref > bestPref)) {
+        bestFields = fields;
+        bestQ = q;
+        bestPref = pref;
+      }
+    }
+    final selected = bestFields ?? _parseParameterHeader(header);
+    _srvSpiC = int.tryParse(selected['spi-c'] ?? '') ?? 0;
+    _srvSpiS = int.tryParse(selected['spi-s'] ?? '') ?? 0;
+    _srvPortC = int.tryParse(selected['port-c'] ?? '') ?? 0;
+    _srvPortS = int.tryParse(selected['port-s'] ?? '') ?? 0;
+    _srvAlg = (selected['alg'] ?? 'hmac-sha-1-96').toLowerCase();
+    _srvEalg = (selected['ealg'] ?? 'null').toLowerCase();
     _log(
-      'Security-Server selected spi-c=$_srvSpiC spi-s=$_srvSpiS port-c=$_srvPortC port-s=$_srvPortS (client offer spi-c=$_secSpiC spi-s=$_secSpiS port-c=$_secPortC port-s=$_secPortS)',
+      'Security-Server selected alg=$_srvAlg ealg=$_srvEalg spi-c=$_srvSpiC spi-s=$_srvSpiS port-c=$_srvPortC port-s=$_srvPortS (client offer spi-c=$_secSpiC spi-s=$_secSpiS port-c=$_secPortC port-s=$_secPortS)',
     );
     final connection = _connection;
     if (connection is _TunnelSipConnection) {
@@ -916,11 +1132,12 @@ class VowifiSmsClient {
       );
     }
     final ordered = _prioritizeImsProfiles(profiles);
+    final serverPortC = _srvPortC > 0 ? _srvPortC : 5060;
     Object? lastError;
     for (var i = 0; i < ordered.length; i++) {
       final profile = ordered[i];
       _log(
-        'REGISTER step2 ims profile=${i + 1}/${ordered.length} name=${profile.name} key=${profile.keyName} spi-in=0x${profile.spiIn.toRadixString(16).padLeft(8, '0')} spi-out=0x${profile.spiOut.toRadixString(16).padLeft(8, '0')} out-port=${profile.portC} in-port=${profile.portIn} peer-in=${profile.peerPortIn}',
+        'REGISTER step2 ims profile=${i + 1}/${ordered.length} name=${profile.name} alg=${profile.alg} ealg=${profile.ealg} key=${profile.keyName} spi-in=0x${profile.spiIn.toRadixString(16).padLeft(8, '0')} spi-out=0x${profile.spiOut.toRadixString(16).padLeft(8, '0')} out-port=${profile.portC} in-port=${profile.portIn} peer-in=${profile.peerPortIn}',
       );
       connection.tunnel.configureImsIpSec(
         spiIn: profile.spiIn,
@@ -928,7 +1145,14 @@ class VowifiSmsClient {
         portC: profile.portC,
         portIn: profile.portIn,
         peerPortIn: profile.peerPortIn,
-        ik: Uint8List.fromList(profile.key),
+        ik: profile.ik,
+        ck: profile.ck,
+        alg: profile.alg,
+        ealg: profile.ealg,
+        serverSpiIn: _secSpiS,
+        serverSpiOut: _srvSpiC,
+        portS: _secPortS,
+        peerServerPortC: serverPortC,
       );
       try {
         final response = await _sendRequestAwaitResponse(
@@ -968,6 +1192,9 @@ class VowifiSmsClient {
     required List<int> ik,
     required List<int> ck,
   }) {
+    if (ik.isEmpty) {
+      return const <_ImsProfile>[];
+    }
     final shapes =
         <
           ({
@@ -980,31 +1207,31 @@ class VowifiSmsClient {
           })
         >[
           (
-            name: 'legacy-ss-cport',
-            spiIn: _secSpiS,
+            name: '3gpp-exact',
+            spiIn: _secSpiC,
             spiOut: _srvSpiS,
-            portC: _secPortC,
-            portIn: _secPortC,
-            peerPortIn: _srvPortC,
-          ),
-          (
-            name: '3gpp-cs',
-            spiIn: _srvSpiS,
-            spiOut: _secSpiC,
-            portC: _secPortC,
-            portIn: _secPortS,
-            peerPortIn: _srvPortC,
-          ),
-          (
-            name: '3gpp-sc',
-            spiIn: _srvSpiC,
-            spiOut: _secSpiS,
             portC: _secPortC,
             portIn: _secPortC,
             peerPortIn: _srvPortS,
           ),
           (
-            name: 'legacy-ss',
+            name: '3gpp-ports',
+            spiIn: _secSpiC,
+            spiOut: _srvSpiS,
+            portC: _secPortC,
+            portIn: _secPortS,
+            peerPortIn: _srvPortS,
+          ),
+          (
+            name: '3gpp-swap-spi',
+            spiIn: _secSpiS,
+            spiOut: _srvSpiC,
+            portC: _secPortC,
+            portIn: _secPortC,
+            peerPortIn: _srvPortC,
+          ),
+          (
+            name: '3gpp-ss',
             spiIn: _secSpiS,
             spiOut: _srvSpiS,
             portC: _secPortC,
@@ -1012,10 +1239,8 @@ class VowifiSmsClient {
             peerPortIn: _srvPortS,
           ),
         ];
-    final keys = <({String name, List<int> key})>[
-      (name: 'IK', key: ik),
-      (name: 'CK', key: ck),
-    ];
+    final ikBytes = Uint8List.fromList(ik);
+    final ckBytes = Uint8List.fromList(ck);
     final out = <_ImsProfile>[];
     final seen = <String>{};
     for (final shape in shapes) {
@@ -1026,33 +1251,28 @@ class VowifiSmsClient {
       final portIn = shape.portIn > 0 ? shape.portIn : portC;
       var peerPortIn = shape.peerPortIn;
       if (peerPortIn <= 0) {
-        peerPortIn = _srvPortS;
-        if (peerPortIn <= 0) {
-          peerPortIn = localPort;
-        }
+        peerPortIn = _srvPortS > 0 ? _srvPortS : 5060;
       }
-      for (final key in keys) {
-        if (key.key.isEmpty) {
-          continue;
-        }
-        final id =
-            '${shape.name}|${shape.spiIn}|${shape.spiOut}|$portC|$portIn|$peerPortIn|${base64.encode(key.key)}';
-        if (!seen.add(id)) {
-          continue;
-        }
-        out.add(
-          _ImsProfile(
-            name: shape.name,
-            spiIn: shape.spiIn,
-            spiOut: shape.spiOut,
-            portC: portC,
-            portIn: portIn,
-            peerPortIn: peerPortIn,
-            key: Uint8List.fromList(key.key),
-            keyName: key.name,
-          ),
-        );
+      final id =
+          '${shape.name}|${shape.spiIn}|${shape.spiOut}|$portC|$portIn|$peerPortIn|$_srvAlg|$_srvEalg';
+      if (!seen.add(id)) {
+        continue;
       }
+      out.add(
+        _ImsProfile(
+          name: shape.name,
+          spiIn: shape.spiIn,
+          spiOut: shape.spiOut,
+          portC: portC,
+          portIn: portIn,
+          peerPortIn: peerPortIn,
+          ik: ikBytes,
+          ck: ckBytes,
+          alg: _srvAlg,
+          ealg: _srvEalg,
+          keyName: 'IK/CK',
+        ),
+      );
     }
     return out;
   }
@@ -1167,7 +1387,13 @@ class VowifiSmsClient {
     onLog?.call(line);
   }
 
-  // ignore: unused_element -- kept for debugging the exchange
+  /// Diagnostics that must reach the application log, not only the dialog that
+  /// started the operation.
+  void _logVisible(String line) {
+    onLog?.call(line);
+    _events.add(VowifiSmsEvent.info(line));
+  }
+
   void _logRequest(String prefix, List<int> raw) {
     final msg = _SipMessage.parse(raw);
     _log('$prefix ${msg.startLine}');
@@ -1388,7 +1614,14 @@ class VowifiSmsClient {
 
   static final Random _secureRandom = Random.secure();
 
-  static int _randomU32() => _secureRandom.nextInt(0x7FFFFFFF);
+  static int _randomNonZeroU32({int? exclude}) {
+    while (true) {
+      final candidate = 1 + _secureRandom.nextInt(0x7FFFFFFE);
+      if (candidate != exclude) {
+        return candidate;
+      }
+    }
+  }
 }
 
 class _Endpoint {
@@ -1474,6 +1707,7 @@ class _TunnelSipConnection implements _SipConnection {
   _TunnelSipConnection(this.tunnel);
 
   final VowifiEpdgTunnel tunnel;
+  bool useTcp = false;
 
   @override
   String get localHost => tunnel.localAddress.address;
@@ -1488,7 +1722,7 @@ class _TunnelSipConnection implements _SipConnection {
   int get remotePort => tunnel.pcscfPort;
 
   @override
-  String get sipTransport => 'UDP';
+  String get sipTransport => useTcp ? 'TCP' : 'UDP';
 
   @override
   StreamSubscription<Uint8List> listen(
@@ -1520,7 +1754,10 @@ class _ImsProfile {
     required this.portC,
     required this.portIn,
     required this.peerPortIn,
-    required this.key,
+    required this.ik,
+    required this.ck,
+    required this.alg,
+    required this.ealg,
     required this.keyName,
   });
 
@@ -1530,7 +1767,10 @@ class _ImsProfile {
   final int portC;
   final int portIn;
   final int peerPortIn;
-  final Uint8List key;
+  final Uint8List ik;
+  final Uint8List ck;
+  final String alg;
+  final String ealg;
   final String keyName;
 }
 
