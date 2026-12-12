@@ -239,7 +239,7 @@ add_library(vowifi_win_audio SHARED
 apply_standard_settings(vowifi_win_audio)
 target_include_directories(vowifi_win_audio PRIVATE "${OPENCORE_AMR_ROOT}/amrnb")
 target_compile_definitions(vowifi_win_audio PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(vowifi_win_audio PRIVATE opencore_amrnb winmm)
+target_link_libraries(vowifi_win_audio PRIVATE opencore_amrnb winmm advapi32 ole32)
 
 
 # === Installation ===

@@ -10,21 +10,29 @@ class VoWifiSettingsStore {
     String scope, {
     Map<String, String> defaults = const {},
   }) async {
-    final preferences = await SharedPreferences.getInstance();
-    final raw = preferences.getString(_key(scope));
     var values = Map<String, String>.from(defaults);
-    if (raw != null) {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map) {
-        values = {
-          for (final key in ['epdg', 'proxy', 'imei'])
-            if (decoded[key] is String) key: decoded[key] as String,
-        };
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final raw = preferences.getString(_key(scope));
+      if (raw != null) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          values = {
+            for (final key in ['epdg', 'proxy', 'imei'])
+              if (decoded[key] is String) key: decoded[key] as String,
+          };
+        }
       }
-    }
-    if (!isValidImei(values['imei'] ?? '')) {
-      values['imei'] = _generateImei();
-      await _write(preferences, scope, values);
+      if (!isValidImei(values['imei'] ?? '')) {
+        values['imei'] = _generateImei();
+        try {
+          await _write(preferences, scope, values);
+        } catch (_) {}
+      }
+    } catch (_) {
+      if (!isValidImei(values['imei'] ?? '')) {
+        values['imei'] = _generateImei();
+      }
     }
     return values;
   }

@@ -8,6 +8,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:flutter/foundation.dart';
 import 'db_init_native.dart' if (dart.library.js_interop) 'db_init_web.dart';
 import 'database_transfer_service.dart';
+import '../utils/desktop_db_fallback_stub.dart'
+    if (dart.library.io) '../utils/desktop_db_fallback_io.dart';
 import '../utils/platform_adapter.dart';
 import 'package:logging/logging.dart';
 
@@ -98,35 +100,50 @@ class DatabaseService {
 
   Future<Database> _initDatabase() async {
     final factory = await initDb();
+    final dbFactory = factory ?? databaseFactory;
 
-    String path;
+    final candidates = <String>[];
     if (kIsWeb) {
-      path = 'nekokolpa2.db';
-    } else {
-      // On Windows, use a user-writable directory instead of Program Files:
-      // %LOCALAPPDATA%\NekokoLPA2\databases\.
-      final localAppData = PlatformX.isWindows
-          ? PlatformX.getEnv('LOCALAPPDATA')
-          : null;
+      candidates.add('nekokolpa2.db');
+    } else if (PlatformX.isWindows) {
+      final localAppData = PlatformX.getEnv('LOCALAPPDATA');
       if (localAppData != null && localAppData.isNotEmpty) {
-        final dbDir = join(localAppData, 'NekokoLPA2', 'databases');
-        PlatformX.ensureDirectory(dbDir);
-        path = join(dbDir, 'nekokolpa2.db');
-      } else {
-        path = join(
-          await (factory?.getDatabasesPath() ?? getDatabasesPath()),
-          'nekokolpa2.db',
+        candidates.add(
+          join(localAppData, 'NekokoLPA2', 'databases', 'nekokolpa2.db'),
         );
       }
+      candidates.addAll(
+        desktopDbFallbackPaths(join('databases', 'nekokolpa2.db')),
+      );
+    } else {
+      candidates.add(
+        join(await dbFactory.getDatabasesPath(), 'nekokolpa2.db'),
+      );
     }
 
-    if (kDebugMode) {
-      _log.fine('Opening database at path: $path (kIsWeb: $kIsWeb)');
-      _log.fine('Using databaseFactory: ${factory ?? "Default"}');
+    Object? lastError;
+    for (final path in candidates) {
+      try {
+        if (!kIsWeb && path != inMemoryDatabasePath) {
+          PlatformX.ensureDirectory(dirname(path));
+        }
+        if (kDebugMode) {
+          _log.fine('Opening database at path: $path (kIsWeb: $kIsWeb)');
+          _log.fine('Using databaseFactory: ${factory ?? "Default"}');
+        }
+        return await _openAtPath(dbFactory, path);
+      } catch (e) {
+        lastError = e;
+        _log.warning('Could not open database at $path: $e');
+      }
     }
+    _log.severe('Error opening database after ${candidates.length} attempts: $lastError');
+    throw StateError('Failed to open database: $lastError');
+  }
 
+  Future<Database> _openAtPath(DatabaseFactory dbFactory, String path) async {
     try {
-      final db = await (factory ?? databaseFactory).openDatabase(
+      final db = await dbFactory.openDatabase(
         path,
         options: OpenDatabaseOptions(
           version: 18,

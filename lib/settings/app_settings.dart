@@ -478,9 +478,13 @@ class AppSettings extends ChangeNotifier {
     final was = vowifiAutoRenew;
     _vowifiAutoRenew = value;
     if (value) {
-      await _prefs?.setBool(_vowifiAutoRenewKey, true);
+      await _safePrefWrite(
+        () => _prefs?.setBool(_vowifiAutoRenewKey, true) ?? Future.value(false),
+      );
     } else {
-      await _prefs?.remove(_vowifiAutoRenewKey);
+      await _safePrefWrite(
+        () => _prefs?.remove(_vowifiAutoRenewKey) ?? Future.value(false),
+      );
     }
     if (was != vowifiAutoRenew) notifyListeners();
   }
@@ -647,6 +651,14 @@ class AppSettings extends ChangeNotifier {
   /// (already set on entry, or every flag write and the marker write
   /// succeeded), and whether a snapshot is stored (already present, or
   /// written by this run).
+  static Future<bool> _safePrefWrite(Future<bool> Function() write) async {
+    try {
+      return await write();
+    } catch (_) {
+      return false;
+    }
+  }
+
   @visibleForTesting
   static Future<({bool completed, bool snapshotStored})>
   migrateRedactionFlags(SharedPreferences prefs) async {
@@ -667,9 +679,8 @@ class AppSettings extends ChangeNotifier {
         final stored = prefs.getBool(key);
         if (stored != null) source[key] = stored;
       }
-      if (!await prefs.setString(
-        _migrationSnapshotKey,
-        jsonEncode(source),
+      if (!await _safePrefWrite(
+        () => prefs.setString(_migrationSnapshotKey, jsonEncode(source)),
       )) {
         return (completed: false, snapshotStored: false);
       }
@@ -693,7 +704,7 @@ class AppSettings extends ChangeNotifier {
     targets.addAll(edits);
     var allWritesSucceeded = true;
     for (final entry in targets.entries) {
-      if (!await prefs.setBool(entry.key, entry.value)) {
+      if (!await _safePrefWrite(() => prefs.setBool(entry.key, entry.value))) {
         allWritesSucceeded = false;
       }
     }
@@ -703,15 +714,19 @@ class AppSettings extends ChangeNotifier {
     if (!allWritesSucceeded) {
       return (completed: false, snapshotStored: true);
     }
-    final markerOk = await prefs.setBool(_migrationMarkerKey, true);
+    final markerOk = await _safePrefWrite(
+      () => prefs.setBool(_migrationMarkerKey, true),
+    );
     if (markerOk) {
       // The edits are now the stored values; drop the pending record.
-      await prefs.remove(_migrationEditsKey);
+      await _safePrefWrite(() => prefs.remove(_migrationEditsKey));
       // A staged preset batch also carries its two modes: apply them
       // now so the migration completes with the full preset, not just
       // the segments. A failed write leaves the batch for the next
       // launch, which replays it once the migration is complete.
-      await _applyPresetBatchModes(prefs);
+      try {
+        await _applyPresetBatchModes(prefs);
+      } catch (_) {}
     }
     return (completed: markerOk, snapshotStored: true);
   }
@@ -732,7 +747,12 @@ class AppSettings extends ChangeNotifier {
     }
     _log.info('Detected variant from flavor.json: $_flavorFileVariant');
 
-    _prefs = await SharedPreferences.getInstance();
+    try {
+      _prefs = await SharedPreferences.getInstance();
+    } catch (e) {
+      _log.warning('Failed to load SharedPreferences; using in-memory defaults: $e');
+      _prefs = null;
+    }
     final themeStr = _prefs?.getString('themeMode') ?? 'system';
     _themeMode = themeStr == 'dark'
         ? ThemeMode.dark
@@ -762,7 +782,11 @@ class AppSettings extends ChangeNotifier {
     // migration is complete, so the pending-migration retry keeps owning
     // the batch until then.
     if (outcome.completed && prefs != null) {
-      await _replayPresetBatch(prefs);
+      try {
+        await _replayPresetBatch(prefs);
+      } catch (e) {
+        _log.warning('Failed to replay preset batch: $e');
+      }
     }
     // Load through _displayValues so a run whose migration did not
     // complete still shows the converted values instead of reading old
@@ -1623,13 +1647,11 @@ class AppSettings extends ChangeNotifier {
       await _removePresetBatch(prefs, raw);
       return;
     }
-    final nicknameOk = await prefs.setInt(
-      'nicknameRedactionMode',
-      modes.$1,
+    final nicknameOk = await _safePrefWrite(
+      () => prefs.setInt('nicknameRedactionMode', modes.$1),
     );
-    final operatorOk = await prefs.setInt(
-      'operatorRedactionMode',
-      modes.$2,
+    final operatorOk = await _safePrefWrite(
+      () => prefs.setInt('operatorRedactionMode', modes.$2),
     );
     if (nicknameOk && operatorOk) {
       await _removePresetBatch(prefs, raw);
@@ -1660,15 +1682,28 @@ class AppSettings extends ChangeNotifier {
     if (batch == null) return;
     var ok = true;
     for (final entry in batch.flags.entries) {
-      ok = await prefs.setBool(entry.key, entry.value) && ok;
+      ok =
+          await _safePrefWrite(() => prefs.setBool(entry.key, entry.value)) &&
+          ok;
     }
     final modes = batch.modes;
     if (modes != null) {
-      ok = await prefs.setInt('nicknameRedactionMode', modes.$1) && ok;
-      ok = await prefs.setInt('operatorRedactionMode', modes.$2) && ok;
+      ok =
+          await _safePrefWrite(
+            () => prefs.setInt('nicknameRedactionMode', modes.$1),
+          ) &&
+          ok;
+      ok =
+          await _safePrefWrite(
+            () => prefs.setInt('operatorRedactionMode', modes.$2),
+          ) &&
+          ok;
     }
     if (!ok) return;
-    await _removePresetBatch(prefs, raw);
+    await _safePrefWrite(() async {
+      await _removePresetBatch(prefs, raw);
+      return true;
+    });
   }
 
   /// Sets one segment flag, recording the edit first when the migration
@@ -1682,7 +1717,7 @@ class AppSettings extends ChangeNotifier {
   ) async {
     if (!await _syncPendingMigrationEdit(key, value)) return false;
     setField(value);
-    await _prefs?.setBool(key, value);
+    await _safePrefWrite(() => _prefs?.setBool(key, value) ?? Future.value(false));
     notifyListeners();
     return true;
   }
@@ -2137,20 +2172,32 @@ class AppSettings extends ChangeNotifier {
     if (!value || !vowifiAvailable || !disclaimerAccepted) {
       _vowifiEnabled = false;
       _vowifiAutoRenew = false;
-      await _prefs?.remove(_vowifiEnabledKey);
-      await _prefs?.remove(_vowifiAutoRenewKey);
+      await _safePrefWrite(
+        () => _prefs?.remove(_vowifiEnabledKey) ?? Future.value(false),
+      );
+      await _safePrefWrite(
+        () => _prefs?.remove(_vowifiAutoRenewKey) ?? Future.value(false),
+      );
       if (!vowifiAvailable) {
         _vowifiConsentVersion = null;
-        await _prefs?.remove(_vowifiConsentVersionKey);
+        await _safePrefWrite(
+          () => _prefs?.remove(_vowifiConsentVersionKey) ?? Future.value(false),
+        );
       }
     } else {
       _vowifiConsentVersion = BuildCapabilities.vowifiConsentVersion;
       _vowifiEnabled = true;
-      await _prefs?.setInt(
-        _vowifiConsentVersionKey,
-        BuildCapabilities.vowifiConsentVersion,
+      await _safePrefWrite(
+        () =>
+            _prefs?.setInt(
+              _vowifiConsentVersionKey,
+              BuildCapabilities.vowifiConsentVersion,
+            ) ??
+            Future.value(false),
       );
-      await _prefs?.setBool(_vowifiEnabledKey, true);
+      await _safePrefWrite(
+        () => _prefs?.setBool(_vowifiEnabledKey, true) ?? Future.value(false),
+      );
     }
 
     if (wasEnabled != vowifiEnabled) notifyListeners();

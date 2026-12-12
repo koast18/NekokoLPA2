@@ -8,6 +8,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pointycastle/export.dart';
 import '../adapter/euicc_adapter.dart';
 import '../plugins/session_plugin.dart';
+import '../utils/desktop_db_fallback_stub.dart'
+    if (dart.library.io) '../utils/desktop_db_fallback_io.dart';
 import '../utils/hex_utils.dart';
 
 import '../utils/apdu_exception.dart';
@@ -32,34 +34,50 @@ class GmDatabase {
   }
 
   Future<Database> _initDb() async {
-    final docsDir = await getApplicationDocumentsDirectory();
-    final path = p.join(docsDir.path, 'gm_plugin_v2.db');
-    return await openDatabase(
-      path,
-      version: 3,
-      onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE psk_cache (
-            eid TEXT PRIMARY KEY,
-            psk TEXT,
-            lastUpdated INTEGER
-          )
-        ''');
-      },
-      onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 3) {
-          await db.execute('DROP TABLE IF EXISTS eid_iccid_mapping');
-          await db.execute('DROP TABLE IF EXISTS psk_cache');
-          await db.execute('''
-            CREATE TABLE psk_cache (
-              eid TEXT PRIMARY KEY,
-              psk TEXT,
-              lastUpdated INTEGER
-            )
-          ''');
+    final candidates = <String>[];
+    try {
+      final docsDir = await getApplicationDocumentsDirectory();
+      candidates.add(p.join(docsDir.path, 'gm_plugin_v2.db'));
+    } catch (_) {}
+    candidates.addAll(desktopDbFallbackPaths('gm_plugin_v2.db'));
+
+    Object? lastError;
+    for (final path in candidates) {
+      try {
+        if (path != inMemoryDatabasePath) {
+          ensureParentDirectory(path);
         }
-      },
-    );
+        return await openDatabase(
+          path,
+          version: 3,
+          onCreate: (db, version) async {
+            await db.execute('''
+              CREATE TABLE psk_cache (
+                eid TEXT PRIMARY KEY,
+                psk TEXT,
+                lastUpdated INTEGER
+              )
+            ''');
+          },
+          onUpgrade: (db, oldVersion, newVersion) async {
+            if (oldVersion < 3) {
+              await db.execute('DROP TABLE IF EXISTS eid_iccid_mapping');
+              await db.execute('DROP TABLE IF EXISTS psk_cache');
+              await db.execute('''
+                CREATE TABLE psk_cache (
+                  eid TEXT PRIMARY KEY,
+                  psk TEXT,
+                  lastUpdated INTEGER
+                )
+              ''');
+            }
+          },
+        );
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw StateError('Failed to open gm_plugin_v2.db: $lastError');
   }
 
   Future<void> savePsk(String eid, String pskHex) async {

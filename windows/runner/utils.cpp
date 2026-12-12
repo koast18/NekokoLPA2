@@ -65,17 +65,27 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string) {
 }
 
 std::wstring GetExecutableDirectory() {
-  wchar_t buffer[MAX_PATH];
-  DWORD length = ::GetModuleFileNameW(nullptr, buffer, MAX_PATH);
-  if (length == 0 || length >= MAX_PATH) {
-    return std::wstring();
+  std::wstring buffer(MAX_PATH, L'\0');
+  while (true) {
+    DWORD length = ::GetModuleFileNameW(
+        nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0) {
+      return std::wstring();
+    }
+    if (length < buffer.size()) {
+      buffer.resize(length);
+      break;
+    }
+    if (buffer.size() >= 32768) {
+      return std::wstring();
+    }
+    buffer.resize(buffer.size() * 2);
   }
 
   // Find the last backslash to get the directory
-  wchar_t* last_slash = wcsrchr(buffer, L'\\');
-  if (last_slash != nullptr) {
-    *last_slash = L'\0';
-    return std::wstring(buffer);
+  const size_t last_slash = buffer.find_last_of(L'\\');
+  if (last_slash != std::wstring::npos) {
+    return buffer.substr(0, last_slash);
   }
 
   return std::wstring();
