@@ -212,6 +212,7 @@ class SmsCodec {
     }
     final udl = raw[index++];
     final userData = raw.sublist(index);
+    final concat = udhi ? _parseConcatUdh(userData) : null;
     final text = _decodeUserData(dcs, udl, userData, udhi);
     return VowifiSmsMessage(
       direction: VowifiSmsDirection.inbound,
@@ -219,6 +220,9 @@ class SmsCodec {
       timestamp: timestamp,
       text: text,
       raw: List<int>.from(raw),
+      concatReference: concat?.reference,
+      concatTotal: concat?.total,
+      concatSequence: concat?.sequence,
     );
   }
 
@@ -499,10 +503,49 @@ class SmsCodec {
     return utc.toLocal();
   }
 
+  static _ConcatUdhInfo? _parseConcatUdh(List<int> userData) {
+    if (userData.isEmpty) {
+      return null;
+    }
+    final udhl = userData[0];
+    final udhEnd = 1 + udhl;
+    if (udhl < 5 || udhEnd > userData.length) {
+      return null;
+    }
+    var pos = 1;
+    while (pos + 2 <= udhEnd) {
+      final iei = userData[pos++];
+      final len = userData[pos++];
+      if (pos + len > udhEnd) {
+        break;
+      }
+      if (iei == 0x00 && len == 3) {
+        final ref = userData[pos];
+        final total = userData[pos + 1];
+        final seq = userData[pos + 2];
+        if (total >= 2 && seq >= 1 && seq <= total) {
+          return _ConcatUdhInfo(reference: ref, total: total, sequence: seq);
+        }
+      } else if (iei == 0x08 && len == 4) {
+        final ref = (userData[pos] << 8) | userData[pos + 1];
+        final total = userData[pos + 2];
+        final seq = userData[pos + 3];
+        if (total >= 2 && seq >= 1 && seq <= total) {
+          return _ConcatUdhInfo(reference: ref, total: total, sequence: seq);
+        }
+      }
+      pos += len;
+    }
+    return null;
+  }
+
   static String _decodeUserData(int dcs, int udl, List<int> raw, bool udhi) {
     var udhBytes = 0;
-    if (udhi) {
+    if (udhi && raw.isNotEmpty) {
       udhBytes = raw.first + 1;
+      if (udhBytes > raw.length) {
+        udhBytes = raw.length;
+      }
     }
     var textLength = udl;
     if (udhi) {
@@ -706,4 +749,16 @@ class _PackedGsm7 {
 
   final Uint8List bytes;
   final int septets;
+}
+
+class _ConcatUdhInfo {
+  const _ConcatUdhInfo({
+    required this.reference,
+    required this.total,
+    required this.sequence,
+  });
+
+  final int reference;
+  final int total;
+  final int sequence;
 }

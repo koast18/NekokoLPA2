@@ -209,6 +209,10 @@ class VowifiSmsMessage {
     this.peer = '',
     this.status = '',
     this.raw = const <int>[],
+    this.concatReference,
+    this.concatTotal,
+    this.concatSequence,
+    this.mergedPartCount,
   });
 
   final VowifiSmsDirection direction;
@@ -217,6 +221,10 @@ class VowifiSmsMessage {
   final String peer;
   final String status;
   final List<int> raw;
+  final int? concatReference;
+  final int? concatTotal;
+  final int? concatSequence;
+  final int? mergedPartCount;
 }
 
 class VowifiAkaChallenge {

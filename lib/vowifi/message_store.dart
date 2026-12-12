@@ -166,6 +166,26 @@ class VoWifiMessageStore {
     );
   }
 
+  /// Returns `total` segment counts for assembled multipart message rows.
+  Future<Map<int, int>> multipartCounts(Iterable<int> messageIds) async {
+    final ids = messageIds.toSet().toList(growable: false);
+    if (ids.isEmpty) {
+      return const <int, int>{};
+    }
+    final database = await _database();
+    final placeholders = List<String>.filled(ids.length, '?').join(',');
+    final rows = await database.rawQuery(
+      'SELECT message_row_id, total FROM vowifi_sms_groups '
+      'WHERE message_row_id IN ($placeholders)',
+      ids,
+    );
+    return <int, int>{
+      for (final row in rows)
+        if (row['message_row_id'] is int && row['total'] is int)
+          row['message_row_id'] as int: row['total'] as int,
+    };
+  }
+
   Future<int> add({
     required String lineKey,
     required String peer,

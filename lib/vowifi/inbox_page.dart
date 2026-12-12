@@ -35,6 +35,7 @@ class _VoWifiInboxPageState extends State<VoWifiInboxPage> {
   late VoWifiMessageStore _store;
   StreamSubscription<void>? _updates;
   List<Map<String, Object?>> _messages = [];
+  Map<int, int> _multipartCounts = const <int, int>{};
   String _direction = 'all';
   (String, String)? _conversation;
   String _query = '';
@@ -84,11 +85,25 @@ class _VoWifiInboxPageState extends State<VoWifiInboxPage> {
     try {
       final messages = await _store.list(widget.lineKey);
       if (!mounted || generation != _loadGeneration) return;
+      final multipartIds = <int>[
+        for (final row in messages)
+          if (row['id'] is int &&
+              (row['message_id'] as String? ?? '').startsWith('multipart:'))
+            row['id'] as int,
+      ];
+      var counts = const <int, int>{};
+      if (multipartIds.isNotEmpty) {
+        try {
+          counts = await _store.multipartCounts(multipartIds);
+        } catch (_) {}
+      }
+      if (!mounted || generation != _loadGeneration) return;
       _selection.retain(
         messages.map((row) => row['id']).whereType<int>().toSet(),
       );
       setState(() {
         _messages = messages;
+        _multipartCounts = counts;
         _failed = false;
         _loading = false;
       });
@@ -480,6 +495,14 @@ class _VoWifiInboxPageState extends State<VoWifiInboxPage> {
     };
     final line = message['line_key'] as String? ?? '';
     final suffix = line.length > 4 ? line.substring(line.length - 4) : line;
+    final rowId = message['id'];
+    final messageId = (message['message_id'] as String? ?? '').trim();
+    final partCount = rowId is int ? _multipartCounts[rowId] : null;
+    final mergedLabel = (partCount != null && partCount >= 2)
+        ? 'Merged from $partCount SMS parts'
+        : messageId.startsWith('multipart:')
+        ? 'Merged from multiple SMS parts'
+        : null;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Card(
@@ -509,6 +532,13 @@ class _VoWifiInboxPageState extends State<VoWifiInboxPage> {
               ),
               const SizedBox(height: 10),
               Text('$state · $time', style: theme.textTheme.bodySmall),
+              if (mergedLabel != null)
+                Text(
+                  mergedLabel,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
               if (widget.lineKey == null && suffix.isNotEmpty)
                 Text(
                   'SIM ····${VoWifiPrivacy.lineSuffix(suffix)}',

@@ -38,6 +38,7 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
   StreamSubscription<void>? _callStoreSub;
   List<Map<String, Object?>> _recentMessages = const <Map<String, Object?>>[];
   List<Map<String, Object?>> _recentCalls = const <Map<String, Object?>>[];
+  Map<int, int> _multipartCounts = const <int, int>{};
   String? _selectedSessionId;
   bool _formattingRecipient = false;
   bool _showDtmfPad = false;
@@ -87,12 +88,23 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
         _messageStore.list(),
         _callStore.list(),
       ]);
+      final recentMsgs = results[0].take(5).toList(growable: false);
+      final multipartIds = <int>[
+        for (final row in recentMsgs)
+          if (row['id'] is int &&
+              (row['message_id'] as String? ?? '').startsWith('multipart:'))
+            row['id'] as int,
+      ];
+      final counts = multipartIds.isEmpty
+          ? const <int, int>{}
+          : await _messageStore.multipartCounts(multipartIds);
       if (!mounted) {
         return;
       }
       setState(() {
-        _recentMessages = results[0].take(5).toList(growable: false);
+        _recentMessages = recentMsgs;
         _recentCalls = results[1].take(5).toList(growable: false);
+        _multipartCounts = counts;
       });
     } catch (_) {
       // History stays empty if database plugins are unavailable (e.g., tests).
@@ -431,6 +443,16 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
     );
   }
 
+  String? _mergedSmsCaption({int? count, bool isMultipart = false}) {
+    if (count != null && count >= 2) {
+      return 'Merged from $count SMS parts';
+    }
+    if (isMultipart) {
+      return 'Merged from multiple SMS parts';
+    }
+    return null;
+  }
+
   Widget _buildOfflineMessagePreview(
     BuildContext context,
     Map<String, Object?> row,
@@ -439,6 +461,12 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
     final peer = row['peer'] as String? ?? '';
     final content = row['content'] as String? ?? '';
     final at = DateTime.tryParse(row['at'] as String? ?? '');
+    final rowId = row['id'];
+    final messageId = (row['message_id'] as String? ?? '').trim();
+    final mergedCaption = _mergedSmsCaption(
+      count: rowId is int ? _multipartCounts[rowId] : null,
+      isMultipart: messageId.startsWith('multipart:'),
+    );
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -471,6 +499,15 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
                   color: AppTheme.onSurfaceSubtle(context),
                 ),
               ),
+              if (mergedCaption != null) ...[
+                const SizedBox(height: 2),
+                Text(
+                  mergedCaption,
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: AppTheme.onSurfaceSubtle(context),
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -1438,6 +1475,16 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
               ),
               style: theme.textTheme.bodyMedium,
             ),
+          if ((_mergedSmsCaption(count: message.mergedPartCount)) != null &&
+              !_isStatusMessage(message)) ...[
+            const SizedBox(height: 4),
+            Text(
+              _mergedSmsCaption(count: message.mergedPartCount)!,
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: AppTheme.onSurfaceSubtle(context),
+              ),
+            ),
+          ],
           if (((deliveryStatus ?? '').isNotEmpty ||
                   (message.status).isNotEmpty) &&
               !_isStatusMessage(message)) ...[

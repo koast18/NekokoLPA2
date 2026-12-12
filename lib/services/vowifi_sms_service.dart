@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:logging/logging.dart';
 import 'package:nlpa2/vowifi_sms/vowifi_sms_plugin.dart';
@@ -29,6 +31,18 @@ typedef VowifiSmsClientFactory =
 class _VowifiOperationCancelled extends UnsupportedError {
   _VowifiOperationCancelled()
     : super('VoWiFi was disabled during this operation.');
+}
+
+class _PendingMultipartGroup {
+  _PendingMultipartGroup({
+    required this.session,
+    required this.createdAt,
+  });
+
+  final VowifiSessionInfo session;
+  final DateTime createdAt;
+  final Map<int, VowifiSmsMessage> parts = <int, VowifiSmsMessage>{};
+  Timer? fallbackTimer;
 }
 
 class VowifiSessionInfo {
@@ -136,6 +150,8 @@ class VowifiSmsService extends ChangeNotifier {
       <String, VowifiSessionInfo>{};
   final Map<String, ({String callId, String state, bool started})>
   _lastCallSnapshot = <String, ({String callId, String state, bool started})>{};
+  final Map<String, _PendingMultipartGroup> _pendingMultipart =
+      <String, _PendingMultipartGroup>{};
   Future<void> _historyTail = Future<void>.value();
   Timer? _autoRenewTimer;
   // A count, not a flag: a reader action and an auto-renew can overlap, and the
@@ -381,6 +397,7 @@ class VowifiSmsService extends ChangeNotifier {
       return;
     }
     _finalizeActiveCallOnTeardown(session);
+    _clearPendingMultipartForSession(session.id);
     await session.dispose();
     await _finishSessionCalls(session);
     if (_sessions.isEmpty) {
@@ -408,6 +425,7 @@ class VowifiSmsService extends ChangeNotifier {
     for (final session in sessions) {
       try {
         _finalizeActiveCallOnTeardown(session);
+        _clearPendingMultipartForSession(session.id);
         await session.dispose();
         await _finishSessionCalls(session);
       } catch (error, stackTrace) {
@@ -544,6 +562,7 @@ class VowifiSmsService extends ChangeNotifier {
     String sessionId,
     VowifiSessionInfo session,
   ) async {
+    _clearPendingMultipartForSession(sessionId);
     if (identical(_sessions[sessionId], session)) {
       _sessions.remove(sessionId);
     }
@@ -665,12 +684,13 @@ class VowifiSmsService extends ChangeNotifier {
     }
     if (event.message != null) {
       final message = event.message!;
-      session.messages.add(message);
       if (message.direction == VowifiSmsDirection.inbound) {
-        _persistMessage(session, message, state: 'received');
-        unawaited(_notifyIncomingSms(session, message));
-      } else if (message.direction == VowifiSmsDirection.outbound) {
-        _persistMessage(session, message, state: 'submitted');
+        _handleIncomingSmsMessage(session, message);
+      } else {
+        session.messages.add(message);
+        if (message.direction == VowifiSmsDirection.outbound) {
+          _persistMessage(session, message, state: 'submitted');
+        }
       }
     }
     if (event.call != null || event.callCleared) {
@@ -724,6 +744,15 @@ class VowifiSmsService extends ChangeNotifier {
       if (rows.isEmpty) {
         return;
       }
+      final multipartIds = <int>[
+        for (final row in rows)
+          if (row['id'] is int &&
+              (row['message_id'] as String? ?? '').startsWith('multipart:'))
+            row['id'] as int,
+      ];
+      final multipartCounts = multipartIds.isEmpty
+          ? const <int, int>{}
+          : await _messageStore.multipartCounts(multipartIds);
       final history = <VowifiSmsMessage>[];
       // list() returns newest-first (id DESC); reverse for chronological order.
       for (final row in rows.reversed) {
@@ -739,6 +768,12 @@ class VowifiSmsService extends ChangeNotifier {
         final timestamp =
             DateTime.tryParse(row['at'] as String? ?? '')?.toLocal() ??
             DateTime.now();
+        final rowId = row['id'];
+        final messageId = (row['message_id'] as String? ?? '').trim();
+        final mergedCount = rowId is int
+            ? multipartCounts[rowId] ??
+                  (messageId.startsWith('multipart:') ? 2 : null)
+            : (messageId.startsWith('multipart:') ? 2 : null);
         history.add(
           VowifiSmsMessage(
             direction: direction,
@@ -746,6 +781,7 @@ class VowifiSmsService extends ChangeNotifier {
             text: row['content'] as String? ?? '',
             timestamp: timestamp,
             status: (row['state'] as String? ?? '').trim(),
+            mergedPartCount: mergedCount,
           ),
         );
       }
@@ -759,6 +795,182 @@ class VowifiSmsService extends ChangeNotifier {
         stackTrace,
       );
     }
+  }
+
+  void _handleIncomingSmsMessage(
+    VowifiSessionInfo session,
+    VowifiSmsMessage message,
+  ) {
+    final total = message.concatTotal;
+    final seq = message.concatSequence;
+    final ref = message.concatReference;
+    if (total == null ||
+        seq == null ||
+        ref == null ||
+        total < 2 ||
+        seq < 1 ||
+        seq > total) {
+      _deliverResolvedIncomingMessage(session, message, persistSingle: true);
+      return;
+    }
+
+    final canUseMultipartStore = message.peer.trim().isNotEmpty;
+    if (canUseMultipartStore) {
+      _persistIncomingSegment(session, message);
+    }
+
+    final peer = message.peer.trim();
+    final baseKey = '${session.id}|$peer|$ref|$total';
+    var entry = _pendingMultipart[baseKey];
+    if (entry != null &&
+        message.timestamp.difference(entry.createdAt).abs() >
+            const Duration(minutes: 5)) {
+      _flushPendingMultipart(baseKey, persistIfNeeded: !canUseMultipartStore);
+      entry = null;
+    }
+    entry ??= _pendingMultipart[baseKey] = _PendingMultipartGroup(
+      session: session,
+      createdAt: message.timestamp,
+    );
+    entry.parts[seq] = message;
+
+    if (entry.parts.length >= total) {
+      final complete = _pendingMultipart.remove(baseKey)!;
+      complete.fallbackTimer?.cancel();
+      final ordered = <VowifiSmsMessage>[
+        for (var i = 1; i <= total; i++) complete.parts[i]!,
+      ];
+      final earliest = ordered
+          .map((part) => part.timestamp)
+          .reduce((a, b) => a.isBefore(b) ? a : b);
+      final merged = VowifiSmsMessage(
+        direction: VowifiSmsDirection.inbound,
+        peer: ordered.first.peer,
+        text: ordered.map((part) => part.text).join(),
+        timestamp: earliest,
+        raw: ordered.first.raw,
+        concatReference: ref,
+        concatTotal: total,
+        mergedPartCount: total,
+      );
+      _deliverResolvedIncomingMessage(
+        session,
+        merged,
+        persistSingle: !canUseMultipartStore,
+      );
+      return;
+    }
+
+    entry.fallbackTimer?.cancel();
+    entry.fallbackTimer = Timer(
+      const Duration(seconds: 12),
+      () => _flushPendingMultipart(
+        baseKey,
+        persistIfNeeded: true,
+        notifyUi: true,
+      ),
+    );
+  }
+
+  void _deliverResolvedIncomingMessage(
+    VowifiSessionInfo session,
+    VowifiSmsMessage message, {
+    required bool persistSingle,
+  }) {
+    session.messages.add(message);
+    if (persistSingle) {
+      _persistMessage(session, message, state: 'received');
+    }
+    unawaited(_notifyIncomingSms(session, message));
+  }
+
+  void _flushPendingMultipart(
+    String baseKey, {
+    required bool persistIfNeeded,
+    bool notifyUi = false,
+  }) {
+    final entry = _pendingMultipart.remove(baseKey);
+    if (entry == null) {
+      return;
+    }
+    entry.fallbackTimer?.cancel();
+    if (!identical(_sessions[entry.session.id], entry.session) ||
+        entry.parts.isEmpty) {
+      return;
+    }
+    final sequences = entry.parts.keys.toList()..sort();
+    final ordered = <VowifiSmsMessage>[
+      for (final seq in sequences) entry.parts[seq]!,
+    ];
+    final earliest = ordered
+        .map((part) => part.timestamp)
+        .reduce((a, b) => a.isBefore(b) ? a : b);
+    final resolved = ordered.length == 1
+        ? ordered.first
+        : VowifiSmsMessage(
+            direction: VowifiSmsDirection.inbound,
+            peer: ordered.first.peer,
+            text: ordered.map((part) => part.text).join(),
+            timestamp: earliest,
+            raw: ordered.first.raw,
+            concatReference: ordered.first.concatReference,
+            concatTotal: ordered.first.concatTotal,
+            mergedPartCount: ordered.length,
+          );
+    _deliverResolvedIncomingMessage(
+      entry.session,
+      resolved,
+      persistSingle: persistIfNeeded,
+    );
+    if (notifyUi) {
+      notifyListeners();
+    }
+  }
+
+  void _clearPendingMultipartForSession(String sessionId) {
+    final prefix = '$sessionId|';
+    final keys = _pendingMultipart.keys
+        .where((key) => key.startsWith(prefix))
+        .toList(growable: false);
+    for (final key in keys) {
+      _pendingMultipart.remove(key)?.fallbackTimer?.cancel();
+    }
+  }
+
+  void _persistIncomingSegment(
+    VowifiSessionInfo session,
+    VowifiSmsMessage message,
+  ) {
+    final lineKey = _lineKeyFor(session);
+    final peer = message.peer.trim();
+    final ref = message.concatReference!;
+    final total = message.concatTotal!;
+    final seq = message.concatSequence!;
+    final at = message.timestamp.toUtc().toIso8601String();
+    final simId = sha256.convert(utf8.encode(lineKey)).toString();
+    final digest = sha256
+        .convert(<int>[
+          ...utf8.encode('$lineKey|$peer|$ref|$total|$seq|$at|'),
+          ...(message.raw.isNotEmpty
+              ? message.raw
+              : utf8.encode(message.text)),
+        ])
+        .toString();
+    unawaited(
+      _enqueueHistory(
+        () => _messageStore.addIncomingSegment(
+          lineKey: lineKey,
+          peer: peer,
+          content: message.text,
+          messageId: 'desktop-seg:$digest',
+          simId: simId,
+          concatReference: ref,
+          concatTotal: total,
+          concatSequence: seq,
+          at: at,
+        ),
+      ),
+    );
   }
 
   void _persistMessage(
@@ -896,6 +1108,10 @@ class VowifiSmsService extends ChangeNotifier {
   @override
   void dispose() {
     _autoRenewTimer?.cancel();
+    for (final pending in _pendingMultipart.values) {
+      pending.fallbackTimer?.cancel();
+    }
+    _pendingMultipart.clear();
     super.dispose();
   }
 

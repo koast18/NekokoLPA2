@@ -350,6 +350,201 @@ void main() {
     },
     skip: !AppSettings().vowifiAvailable,
   );
+
+  test(
+    'SmsCodec parses 8-bit and 16-bit concatenated UDH references',
+    () {
+      List<int> wrapRpData(List<int> tpdu) => <int>[
+        0x01,
+        0x01,
+        0x00,
+        0x00,
+        tpdu.length,
+        ...tpdu,
+      ];
+
+      // 8-bit ref UDH (ref=42, total=3, seq=2) with GSM-7 "AB".
+      final gsm7Tpdu = <int>[
+        0x44,
+        0x05, 0x81, 0x79, 0x88, 0xF8,
+        0x00,
+        0x00,
+        0x62, 0x21, 0x21, 0x80, 0x85, 0x00, 0x00,
+        0x09, // 7 UDH septets + 2 text septets
+        0x05, 0x00, 0x03, 0x2A, 0x03, 0x02,
+        0x82, 0x42,
+      ];
+      final decoded8 = SmsCodec.decode(
+        'application/vnd.3gpp.sms',
+        wrapRpData(gsm7Tpdu),
+      );
+      expect(decoded8.direction, VowifiSmsDirection.inbound);
+      expect(decoded8.peer, '97888');
+      expect(decoded8.text, 'AB');
+      expect(decoded8.concatReference, 42);
+      expect(decoded8.concatTotal, 3);
+      expect(decoded8.concatSequence, 2);
+
+      // 16-bit ref UDH (ref=0x1234, total=2, seq=1) with UCS-2 "Hi".
+      final ucs2Tpdu = <int>[
+        0x44,
+        0x05, 0x81, 0x79, 0x88, 0xF8,
+        0x00,
+        0x08,
+        0x62, 0x21, 0x21, 0x80, 0x85, 0x00, 0x00,
+        0x0B, // 7 UDH bytes + 4 UCS-2 bytes
+        0x06, 0x08, 0x04, 0x12, 0x34, 0x02, 0x01,
+        0x00, 0x48, 0x00, 0x69,
+      ];
+      final decoded16 = SmsCodec.decode(
+        'application/vnd.3gpp.sms',
+        wrapRpData(ucs2Tpdu),
+      );
+      expect(decoded16.text, 'Hi');
+      expect(decoded16.concatReference, 0x1234);
+      expect(decoded16.concatTotal, 2);
+      expect(decoded16.concatSequence, 1);
+    },
+  );
+
+  test(
+    'concatenated incoming SMS parts assemble into one timeline card, notification, and DB row',
+    () async {
+      final simService = _FakeSimService();
+      final notif = LocalNotificationService.forTesting();
+      await notif.init();
+      final foreground = <ForegroundNotification>[];
+      final notifSub = notif.foregroundNotificationStream.listen(
+        foreground.add,
+      );
+      late _FakeSmsClient client;
+
+      try {
+        final service = VowifiSmsService.forTesting(
+          simService: simService,
+          notificationService: notif,
+          messageStore: messageStore,
+          callStore: callStore,
+          clientFactory:
+              ({
+                required adapter,
+                required reader,
+                required info,
+                required config,
+                onLog,
+              }) {
+                client = _FakeSmsClient(config: config);
+                return client;
+              },
+        );
+
+        final adapter = _FakeAdapter();
+        final reader = Reader(id: 'r1', name: 'Reader 1', source: adapter);
+        final session = await service.connectCurrentCard(
+          adapter: adapter,
+          reader: reader,
+        );
+
+        // Emit parts 2/3, 1/3, then 3/3 out of order.
+        client.emitEvent(
+          VowifiSmsEvent.message(
+            VowifiSmsMessage(
+              direction: VowifiSmsDirection.inbound,
+              peer: '97888',
+              text: 'WiFi calling ',
+              timestamp: now.add(const Duration(seconds: 2)),
+              concatReference: 99,
+              concatTotal: 3,
+              concatSequence: 2,
+            ),
+          ),
+        );
+        await service.flushHistoryForTesting();
+        expect(session.messages, isEmpty);
+        expect(await messageStore.list('8901000000'), isEmpty);
+        expect(foreground, isEmpty);
+
+        client.emitEvent(
+          VowifiSmsEvent.message(
+            VowifiSmsMessage(
+              direction: VowifiSmsDirection.inbound,
+              peer: '97888',
+              text: 'Hello. ',
+              timestamp: now.add(const Duration(seconds: 1)),
+              concatReference: 99,
+              concatTotal: 3,
+              concatSequence: 1,
+            ),
+          ),
+        );
+        await service.flushHistoryForTesting();
+        expect(session.messages, isEmpty);
+        expect(await messageStore.list('8901000000'), isEmpty);
+        expect(foreground, isEmpty);
+
+        client.emitEvent(
+          VowifiSmsEvent.message(
+            VowifiSmsMessage(
+              direction: VowifiSmsDirection.inbound,
+              peer: '97888',
+              text: 'enabled.',
+              timestamp: now.add(const Duration(seconds: 3)),
+              concatReference: 99,
+              concatTotal: 3,
+              concatSequence: 3,
+            ),
+          ),
+        );
+        await service.flushHistoryForTesting();
+
+        expect(session.messages, hasLength(1));
+        expect(session.messages.single.text, 'Hello. WiFi calling enabled.');
+        expect(session.messages.single.mergedPartCount, 3);
+        expect(foreground, hasLength(1));
+        expect(foreground.single.body, '••••••');
+
+        final rows = await messageStore.list('8901000000');
+        expect(rows, hasLength(1));
+        expect(rows.single['content'], 'Hello. WiFi calling enabled.');
+        expect((rows.single['message_id'] as String?), startsWith('multipart:'));
+        final counts = await messageStore.multipartCounts([
+          rows.single['id'] as int,
+        ]);
+        expect(counts[rows.single['id'] as int], 3);
+        await service.disconnectAll();
+
+        // Simulate app restart and reconnection.
+        final restoredService = VowifiSmsService.forTesting(
+          simService: simService,
+          notificationService: notif,
+          messageStore: messageStore,
+          callStore: callStore,
+          clientFactory:
+              ({
+                required adapter,
+                required reader,
+                required info,
+                required config,
+                onLog,
+              }) => _FakeSmsClient(config: config),
+        );
+        final restoredSession = await restoredService.connectCurrentCard(
+          adapter: adapter,
+          reader: Reader(id: 'r2', name: 'Other Reader', source: adapter),
+        );
+        expect(restoredSession.messages, hasLength(1));
+        expect(
+          restoredSession.messages.single.text,
+          'Hello. WiFi calling enabled.',
+        );
+        expect(restoredSession.messages.single.mergedPartCount, 3);
+        await restoredService.disconnectAll();
+      } finally {
+        await notifSub.cancel();
+      }
+    },
+    skip: !AppSettings().vowifiAvailable,
+  );
 }
 
 class _CountingCallStore extends VoWifiCallStore {
