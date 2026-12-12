@@ -10,6 +10,8 @@ import 'operator_icon_service.dart';
 import 'local_notification_service.dart';
 import 'vowifi_sim_service.dart';
 import '../settings/app_settings.dart';
+import '../vowifi/call_store.dart';
+import '../vowifi/message_store.dart';
 import '../vowifi/privacy_redaction.dart';
 import '../vowifi/settings_store.dart';
 import '../utils/imei_codec.dart';
@@ -98,16 +100,22 @@ class VowifiSmsService extends ChangeNotifier {
   VowifiSmsService._()
     : _simService = VowifiSimService(),
       _notificationService = LocalNotificationService(),
+      _messageStore = VoWifiMessageStore(),
+      _callStore = VoWifiCallStore(),
       _clientFactory = null;
 
   @visibleForTesting
   VowifiSmsService.forTesting({
     required VowifiSimService simService,
     LocalNotificationService? notificationService,
+    VoWifiMessageStore? messageStore,
+    VoWifiCallStore? callStore,
     VowifiSmsClientFactory? clientFactory,
     bool startTimer = false,
   }) : _simService = simService,
        _notificationService = notificationService ?? LocalNotificationService(),
+       _messageStore = messageStore ?? VoWifiMessageStore(),
+       _callStore = callStore ?? VoWifiCallStore(),
        _clientFactory = clientFactory {
     if (startTimer) {
       _startAutoRenewTimer();
@@ -121,9 +129,14 @@ class VowifiSmsService extends ChangeNotifier {
 
   final VowifiSimService _simService;
   final LocalNotificationService _notificationService;
+  final VoWifiMessageStore _messageStore;
+  final VoWifiCallStore _callStore;
   final VowifiSmsClientFactory? _clientFactory;
   final Map<String, VowifiSessionInfo> _sessions =
       <String, VowifiSessionInfo>{};
+  final Map<String, ({String callId, String state, bool started})>
+  _lastCallSnapshot = <String, ({String callId, String state, bool started})>{};
+  Future<void> _historyTail = Future<void>.value();
   Timer? _autoRenewTimer;
   // A count, not a flag: a reader action and an auto-renew can overlap, and the
   // first to finish must not report the service idle.
@@ -240,6 +253,8 @@ class VowifiSmsService extends ChangeNotifier {
         await _discardSession(sessionId, session);
         rethrow;
       }
+      await _restoreSessionMessages(session);
+      _ensureOperationActive(operationEpoch);
       session.state = VowifiSmsConnectionState.registered;
       session.expiresAt = client.registeredUntil;
       session.totalDuration =
@@ -365,7 +380,9 @@ class VowifiSmsService extends ChangeNotifier {
     if (session == null) {
       return;
     }
+    _finalizeActiveCallOnTeardown(session);
     await session.dispose();
+    await _finishSessionCalls(session);
     if (_sessions.isEmpty) {
       _autoRenewTimer?.cancel();
       _autoRenewTimer = null;
@@ -390,7 +407,9 @@ class VowifiSmsService extends ChangeNotifier {
     if (sessions.isNotEmpty) notifyListeners();
     for (final session in sessions) {
       try {
+        _finalizeActiveCallOnTeardown(session);
         await session.dispose();
+        await _finishSessionCalls(session);
       } catch (error, stackTrace) {
         _log.warning(
           'Failed to disconnect VoWiFi session ${session.id} while disabling: $error',
@@ -412,7 +431,30 @@ class VowifiSmsService extends ChangeNotifier {
       throw StateError('Unknown VoWiFi session');
     }
     await _runBusy(() async {
-      await session.client.sendTextSms(to, text);
+      final beforeOutbound = session.messages
+          .where((message) => message.direction == VowifiSmsDirection.outbound)
+          .length;
+      try {
+        await session.client.sendTextSms(to, text);
+      } catch (_) {
+        final afterOutbound = session.messages
+            .where((message) => message.direction == VowifiSmsDirection.outbound)
+            .length;
+        if (afterOutbound == beforeOutbound) {
+          _persistMessage(
+            session,
+            VowifiSmsMessage(
+              direction: VowifiSmsDirection.outbound,
+              peer: to,
+              text: text,
+              timestamp: DateTime.now(),
+              status: 'failed',
+            ),
+            state: 'failed',
+          );
+        }
+        rethrow;
+      }
       _ensureOperationActive(operationEpoch);
       session.expiresAt = session.client.registeredUntil;
       notifyListeners();
@@ -580,6 +622,20 @@ class VowifiSmsService extends ChangeNotifier {
   @visibleForTesting
   Future<void> checkAutoRenewForTesting() => _checkAutoRenew();
 
+  @visibleForTesting
+  Future<void> flushHistoryForTesting() async {
+    // Allow queued broadcast stream events to enter _handleEvent before
+    // draining the serialized persistence tail.
+    await Future<void>.delayed(Duration.zero);
+    while (true) {
+      final tail = _historyTail;
+      await tail;
+      if (identical(tail, _historyTail)) {
+        break;
+      }
+    }
+  }
+
   void _handleEvent(VowifiSessionInfo session, VowifiSmsEvent event) {
     if (event.state != null) {
       session.state = event.state!;
@@ -608,15 +664,201 @@ class VowifiSmsService extends ChangeNotifier {
       _log.warning(event.error!);
     }
     if (event.message != null) {
-      session.messages.add(event.message!);
-      if (event.message!.direction == VowifiSmsDirection.inbound) {
-        unawaited(_notifyIncomingSms(session, event.message!));
+      final message = event.message!;
+      session.messages.add(message);
+      if (message.direction == VowifiSmsDirection.inbound) {
+        _persistMessage(session, message, state: 'received');
+        unawaited(_notifyIncomingSms(session, message));
+      } else if (message.direction == VowifiSmsDirection.outbound) {
+        _persistMessage(session, message, state: 'submitted');
       }
     }
     if (event.call != null || event.callCleared) {
+      final previousCall = session.activeCall;
       session.activeCall = event.call;
+      if (event.call != null) {
+        _persistActiveCall(session, event.call!);
+      } else {
+        final endedCall = event.endedCall ?? previousCall;
+        if (endedCall != null) {
+          _persistEndedCall(
+            session,
+            endedCall,
+            stateOverride: event.endedState,
+            errorOverride: event.error,
+          );
+        } else {
+          _lastCallSnapshot.remove(session.id);
+        }
+      }
     }
     notifyListeners();
+  }
+
+  String _lineKeyFor(VowifiSessionInfo session) {
+    final iccid = session.iccid.trim();
+    return iccid.isNotEmpty ? iccid : session.id;
+  }
+
+  Future<void> _enqueueHistory(Future<void> Function() action) {
+    final next = _historyTail.then((_) async {
+      try {
+        await action();
+      } catch (error, stackTrace) {
+        _log.warning(
+          'VoWiFi history persistence skipped: $error',
+          error,
+          stackTrace,
+        );
+      }
+    });
+    _historyTail = next;
+    return next;
+  }
+
+  Future<void> _restoreSessionMessages(VowifiSessionInfo session) async {
+    final lineKey = _lineKeyFor(session);
+    try {
+      await _historyTail;
+      final rows = await _messageStore.list(lineKey);
+      if (rows.isEmpty) {
+        return;
+      }
+      final history = <VowifiSmsMessage>[];
+      // list() returns newest-first (id DESC); reverse for chronological order.
+      for (final row in rows.reversed) {
+        final rawDirection = (row['direction'] as String? ?? '').toLowerCase();
+        final direction = switch (rawDirection) {
+          'outgoing' => VowifiSmsDirection.outbound,
+          'incoming' => VowifiSmsDirection.inbound,
+          _ => null,
+        };
+        if (direction == null) {
+          continue;
+        }
+        final timestamp =
+            DateTime.tryParse(row['at'] as String? ?? '')?.toLocal() ??
+            DateTime.now();
+        history.add(
+          VowifiSmsMessage(
+            direction: direction,
+            peer: row['peer'] as String? ?? '',
+            text: row['content'] as String? ?? '',
+            timestamp: timestamp,
+            status: (row['state'] as String? ?? '').trim(),
+          ),
+        );
+      }
+      if (history.isNotEmpty) {
+        session.messages.insertAll(0, history);
+      }
+    } catch (error, stackTrace) {
+      _log.warning(
+        'Could not restore VoWiFi messages for $lineKey: $error',
+        error,
+        stackTrace,
+      );
+    }
+  }
+
+  void _persistMessage(
+    VowifiSessionInfo session,
+    VowifiSmsMessage message, {
+    required String state,
+  }) {
+    final lineKey = _lineKeyFor(session);
+    final direction = message.direction == VowifiSmsDirection.outbound
+        ? 'outgoing'
+        : 'incoming';
+    final at = message.timestamp.toUtc().toIso8601String();
+    unawaited(
+      _enqueueHistory(
+        () => _messageStore.add(
+          lineKey: lineKey,
+          peer: message.peer.trim(),
+          content: message.text,
+          direction: direction,
+          state: state,
+          at: at,
+        ),
+      ),
+    );
+  }
+
+  void _persistActiveCall(VowifiSessionInfo session, VowifiCallInfo call) {
+    final snapshot = (
+      callId: call.callId,
+      state: call.state.name,
+      started: call.startedAt != null,
+    );
+    if (_lastCallSnapshot[session.id] == snapshot) {
+      return;
+    }
+    _lastCallSnapshot[session.id] = snapshot;
+    final lineKey = _lineKeyFor(session);
+    unawaited(
+      _enqueueHistory(
+        () => _callStore.record(
+          lineKey: lineKey,
+          call: <String, dynamic>{
+            'call_id': call.callId,
+            'peer': call.peer,
+            'direction': call.isOutgoing ? 'outgoing' : 'incoming',
+            'state': call.state.name,
+            if (call.startedAt != null)
+              'started_at': call.startedAt!.toUtc().toIso8601String(),
+            if (call.lastError.isNotEmpty) 'last_error': call.lastError,
+          },
+        ),
+      ),
+    );
+  }
+
+  void _persistEndedCall(
+    VowifiSessionInfo session,
+    VowifiCallInfo call, {
+    String? stateOverride,
+    String? errorOverride,
+  }) {
+    _lastCallSnapshot.remove(session.id);
+    final effectiveError = (errorOverride ?? '').isNotEmpty
+        ? errorOverride!
+        : call.lastError;
+    final effectiveState = (stateOverride != null && stateOverride.isNotEmpty)
+        ? stateOverride
+        : (effectiveError.isNotEmpty ? 'failed' : 'ended');
+    final lineKey = _lineKeyFor(session);
+    unawaited(
+      _enqueueHistory(
+        () => _callStore.record(
+          lineKey: lineKey,
+          call: <String, dynamic>{
+            'call_id': call.callId,
+            'peer': call.peer,
+            'direction': call.isOutgoing ? 'outgoing' : 'incoming',
+            'state': effectiveState,
+            if (call.startedAt != null)
+              'started_at': call.startedAt!.toUtc().toIso8601String(),
+            if (effectiveError.isNotEmpty) 'last_error': effectiveError,
+          },
+        ),
+      ),
+    );
+  }
+
+  void _finalizeActiveCallOnTeardown(VowifiSessionInfo session) {
+    final active = session.activeCall;
+    session.activeCall = null;
+    if (active != null) {
+      _persistEndedCall(session, active, stateOverride: 'interrupted');
+    } else {
+      _lastCallSnapshot.remove(session.id);
+    }
+  }
+
+  Future<void> _finishSessionCalls(VowifiSessionInfo session) {
+    final lineKey = _lineKeyFor(session);
+    return _enqueueHistory(() => _callStore.finishActive(lineKey: lineKey));
   }
 
   Future<void> _notifyIncomingSms(

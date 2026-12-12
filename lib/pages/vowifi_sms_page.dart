@@ -9,7 +9,11 @@ import '../l10n/app_localizations.dart';
 import '../services/vowifi_sms_service.dart';
 import '../settings/app_settings.dart';
 import '../theme/app_theme.dart';
+import '../vowifi/call_history_page.dart';
+import '../vowifi/call_store.dart';
+import '../vowifi/inbox_page.dart';
 import '../vowifi/l10n.dart';
+import '../vowifi/message_store.dart';
 import '../vowifi/privacy_redaction.dart';
 import '../widgets/styled_header_scaffold.dart';
 
@@ -24,10 +28,16 @@ class VowifiSmsPage extends StatefulWidget {
 
 class _VowifiSmsPageState extends State<VowifiSmsPage> {
   final VowifiSmsService _service = VowifiSmsService();
+  final VoWifiMessageStore _messageStore = VoWifiMessageStore();
+  final VoWifiCallStore _callStore = VoWifiCallStore();
   final TextEditingController _toController = TextEditingController();
   final TextEditingController _messageController = TextEditingController();
   final TextEditingController _dialController = TextEditingController();
   Timer? _ticker;
+  StreamSubscription<void>? _messageStoreSub;
+  StreamSubscription<void>? _callStoreSub;
+  List<Map<String, Object?>> _recentMessages = const <Map<String, Object?>>[];
+  List<Map<String, Object?>> _recentCalls = const <Map<String, Object?>>[];
   String? _selectedSessionId;
   bool _formattingRecipient = false;
   bool _showDtmfPad = false;
@@ -43,6 +53,13 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
     });
     _toController.addListener(_formatRecipientController);
     _dialController.addListener(_onDialChanged);
+    _messageStoreSub = VoWifiMessageStore.changes.listen(
+      (_) => unawaited(_loadRecentHistory()),
+    );
+    _callStoreSub = VoWifiCallStore.changes.listen(
+      (_) => unawaited(_loadRecentHistory()),
+    );
+    unawaited(_loadRecentHistory());
   }
 
   void _onDialChanged() {
@@ -54,12 +71,92 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
   @override
   void dispose() {
     _ticker?.cancel();
+    _messageStoreSub?.cancel();
+    _callStoreSub?.cancel();
     _toController.removeListener(_formatRecipientController);
     _dialController.removeListener(_onDialChanged);
     _toController.dispose();
     _messageController.dispose();
     _dialController.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadRecentHistory() async {
+    try {
+      final results = await Future.wait([
+        _messageStore.list(),
+        _callStore.list(),
+      ]);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _recentMessages = results[0].take(5).toList(growable: false);
+        _recentCalls = results[1].take(5).toList(growable: false);
+      });
+    } catch (_) {
+      // History stays empty if database plugins are unavailable (e.g., tests).
+    }
+  }
+
+  String? _historyLineKey(VowifiSessionInfo? session) {
+    if (session == null) {
+      return null;
+    }
+    final iccid = session.iccid.trim();
+    return iccid.isNotEmpty ? iccid : session.id;
+  }
+
+  void _selectSessionByLineKey(String lineKey) {
+    if (lineKey.isEmpty) {
+      return;
+    }
+    for (final session in _service.sessions) {
+      if (session.iccid.trim() == lineKey || session.id == lineKey) {
+        _selectedSessionId = session.id;
+        return;
+      }
+    }
+  }
+
+  void _openInbox({String? lineKey}) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => VoWifiInboxPage(
+          lineKey: lineKey,
+          onReply: (line, peer) {
+            if (!mounted) {
+              return;
+            }
+            Navigator.of(context).pop();
+            setState(() {
+              _selectSessionByLineKey(line);
+              _toController.text = peer;
+            });
+          },
+        ),
+      ),
+    );
+  }
+
+  void _openCallHistory({String? lineKey}) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => VoWifiCallHistoryPage(
+          lineKey: lineKey,
+          onSelectNumber: (line, peer) {
+            if (!mounted) {
+              return;
+            }
+            Navigator.of(context).pop();
+            setState(() {
+              _selectSessionByLineKey(line);
+              _dialController.text = peer;
+            });
+          },
+        ),
+      ),
+    );
   }
 
   @override
@@ -82,6 +179,17 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
           title: 'VoWiFi',
           subtitle: '${sessions.length} active session(s)',
           actions: [
+            IconButton(
+              tooltip: voWifiL10n(context).voWifiMessages,
+              onPressed: () => _openInbox(lineKey: _historyLineKey(selected)),
+              icon: const Icon(Icons.forum_outlined),
+            ),
+            IconButton(
+              tooltip: voWifiL10n(context).voWifiCallHistory,
+              onPressed: () =>
+                  _openCallHistory(lineKey: _historyLineKey(selected)),
+              icon: const Icon(Icons.history_rounded),
+            ),
             const VoWifiPrivacyAction(),
             IconButton(
               tooltip: l10n.vowifiAutoRenewSubtitle,
@@ -146,36 +254,236 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
 
   Widget _buildEmptyState(BuildContext context) {
     final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surface,
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Column(
+            children: [
+              Icon(
+                Icons.wifi_calling_3_outlined,
+                size: 42,
+                color: AppTheme.onSurfaceSubtle(context),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'No active VoWiFi sessions.',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Load a SIM into VoWiFi from the device page.',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: AppTheme.onSurfaceSubtle(context),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: () => _openInbox(),
+                    icon: const Icon(Icons.forum_outlined, size: 18),
+                    label: Text(voWifiL10n(context).voWifiMessages),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => _openCallHistory(),
+                    icon: const Icon(Icons.history_rounded, size: 18),
+                    label: Text(voWifiL10n(context).voWifiCallHistory),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        if (_recentCalls.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          _buildOfflineHistorySection(
+            context,
+            title: voWifiL10n(context).voWifiCallHistory,
+            icon: Icons.history_rounded,
+            onViewAll: () => _openCallHistory(),
+            children: _recentCalls
+                .map((row) => _buildOfflineCallPreview(context, row))
+                .toList(growable: false),
+          ),
+        ],
+        if (_recentMessages.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          _buildOfflineHistorySection(
+            context,
+            title: voWifiL10n(context).voWifiMessages,
+            icon: Icons.forum_outlined,
+            onViewAll: () => _openInbox(),
+            children: _recentMessages
+                .map((row) => _buildOfflineMessagePreview(context, row))
+                .toList(growable: false),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildOfflineHistorySection(
+    BuildContext context, {
+    required String title,
+    required IconData icon,
+    required VoidCallback onViewAll,
+    required List<Widget> children,
+  }) {
+    final theme = Theme.of(context);
     return Container(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: theme.colorScheme.surface,
         borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: theme.colorScheme.outlineVariant.withValues(alpha: 0.25),
+        ),
       ),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(
-            Icons.wifi_calling_3_outlined,
-            size: 42,
-            color: AppTheme.onSurfaceSubtle(context),
+          Row(
+            children: [
+              Icon(icon, size: 18, color: theme.colorScheme.primary),
+              const SizedBox(width: 8),
+              Text(
+                title,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const Spacer(),
+              TextButton(
+                onPressed: onViewAll,
+                child: Text(voWifiL10n(context).voWifiAll),
+              ),
+            ],
           ),
-          const SizedBox(height: 12),
+          const Divider(height: 12),
+          for (var i = 0; i < children.length; i++) ...[
+            if (i > 0) const Divider(height: 12),
+            children[i],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOfflineCallPreview(
+    BuildContext context,
+    Map<String, Object?> row,
+  ) {
+    final incoming = row['direction'] == 'incoming';
+    final peer = row['peer'] as String? ?? '';
+    final outcome = row['outcome'] as String? ?? '';
+    final seconds = row['duration_seconds'] as int? ?? 0;
+    final duration = '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+    final at = DateTime.tryParse(row['first_seen_at'] as String? ?? '');
+    return Row(
+      children: [
+        Icon(
+          incoming ? Icons.call_received_rounded : Icons.call_made_rounded,
+          size: 16,
+          color: Theme.of(context).colorScheme.primary,
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                peer.isEmpty
+                    ? voWifiL10n(context).voWifiUnknownCaller
+                    : VoWifiPrivacy.phoneNumber(peer),
+                style: Theme.of(
+                  context,
+                ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              Text(
+                '${incoming ? voWifiL10n(context).voWifiIncoming : voWifiL10n(context).voWifiOutgoing} · $outcome · $duration',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppTheme.onSurfaceSubtle(context),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (at != null)
           Text(
-            'No active VoWiFi sessions.',
-            style: theme.textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w700,
+            _formatTimestamp(at),
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: AppTheme.onSurfaceSubtle(context),
             ),
           ),
-          const SizedBox(height: 8),
+      ],
+    );
+  }
+
+  Widget _buildOfflineMessagePreview(
+    BuildContext context,
+    Map<String, Object?> row,
+  ) {
+    final outgoing = row['direction'] == 'outgoing';
+    final peer = row['peer'] as String? ?? '';
+    final content = row['content'] as String? ?? '';
+    final at = DateTime.tryParse(row['at'] as String? ?? '');
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(
+          outgoing ? Icons.north_east_rounded : Icons.south_west_rounded,
+          size: 16,
+          color: outgoing
+              ? Theme.of(context).colorScheme.primary
+              : AppTheme.onSurfaceSubtle(context),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                VoWifiPrivacy.phoneNumber(peer),
+                style: Theme.of(
+                  context,
+                ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              Text(
+                VoWifiPrivacy.privateText(
+                  content,
+                  voWifiL10n(context).voWifiMessageHidden,
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: AppTheme.onSurfaceSubtle(context),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (at != null) ...[
+          const SizedBox(width: 8),
           Text(
-            'Load a SIM into VoWiFi from the device page.',
-            textAlign: TextAlign.center,
-            style: theme.textTheme.bodySmall?.copyWith(
+            _formatTimestamp(at),
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
               color: AppTheme.onSurfaceSubtle(context),
             ),
           ),
         ],
-      ),
+      ],
     );
   }
 
@@ -459,11 +767,22 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
               _buildErrorBanner(context, session.lastError!),
             ],
             const SizedBox(height: 18),
-            Text(
-              'Messages',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w800,
-              ),
+            Row(
+              children: [
+                Text(
+                  'Messages',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: () =>
+                      _openInbox(lineKey: _historyLineKey(session)),
+                  icon: const Icon(Icons.forum_outlined, size: 16),
+                  label: Text(voWifiL10n(context).voWifiMessages),
+                ),
+              ],
             ),
             const SizedBox(height: 4),
             Text(
@@ -749,7 +1068,14 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
                 ),
               ),
               const Spacer(),
-              if (call != null && call.codec.isNotEmpty)
+              TextButton.icon(
+                onPressed: () =>
+                    _openCallHistory(lineKey: _historyLineKey(session)),
+                icon: const Icon(Icons.history_rounded, size: 16),
+                label: Text(voWifiL10n(context).voWifiCallHistory),
+              ),
+              if (call != null && call.codec.isNotEmpty) ...[
+                const SizedBox(width: 6),
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 8,
@@ -767,6 +1093,7 @@ class _VowifiSmsPageState extends State<VowifiSmsPage> {
                     ),
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 12),
