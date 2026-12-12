@@ -163,11 +163,14 @@ class VowifiPlugin extends ProfilePlugin {
       });
     });
 
+    BuildContext? dialogRouteContext;
+    var dialogClosed = false;
     unawaited(
       showDialog<void>(
         context: context,
         barrierDismissible: false,
         builder: (dialogContext) {
+          dialogRouteContext = dialogContext;
           final isQitta = AppSettings().variant == 'qitta';
           return AlertDialog(
             title: ValueListenableBuilder<String>(
@@ -230,7 +233,10 @@ class VowifiPlugin extends ProfilePlugin {
             ],
           );
         },
-      ).whenComplete(scrollController.dispose),
+      ).whenComplete(() {
+        dialogClosed = true;
+        scrollController.dispose();
+      }),
     );
 
     try {
@@ -244,6 +250,13 @@ class VowifiPlugin extends ProfilePlugin {
       title.value = 'VoWiFi load complete';
       appendLog('Session created successfully.');
       done.value = true;
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      final activeDialogContext = dialogRouteContext;
+      if (!dialogClosed &&
+          activeDialogContext != null &&
+          activeDialogContext.mounted) {
+        Navigator.of(activeDialogContext).pop();
+      }
       if (!context.mounted) {
         return;
       }
