@@ -11,6 +11,7 @@ import 'local_notification_service.dart';
 import 'vowifi_sim_service.dart';
 import '../settings/app_settings.dart';
 import '../vowifi/privacy_redaction.dart';
+import '../vowifi/settings_store.dart';
 import '../utils/imei_codec.dart';
 import '../utils/vowifi_reader_support.dart';
 
@@ -142,6 +143,7 @@ class VowifiSmsService extends ChangeNotifier {
     required Reader reader,
     EuiccProfile? activeProfile,
     String sipServerOverride = '',
+    String epdgServerOverride = '',
     void Function(String line)? onLog,
   }) async {
     final operationEpoch = _beginOperation();
@@ -158,11 +160,21 @@ class VowifiSmsService extends ChangeNotifier {
       onLog?.call(
         'Derived SIM info: iccid=${info.iccid} imsi=${info.imsi} smsc=${info.smsc}',
       );
+      // Fall back to the ePDG saved for this line in the main VoWiFi page
+      // (keyed by ICCID) so the existing override field actually takes effect.
+      var effectiveEpdg = epdgServerOverride.trim();
+      if (effectiveEpdg.isEmpty && info.iccid.trim().isNotEmpty) {
+        try {
+          final stored = await VoWifiSettingsStore().load(info.iccid);
+          effectiveEpdg = (stored['epdg'] ?? '').trim();
+        } catch (_) {}
+      }
       final config = await _deriveSmsConfig(
         info,
         transport: VowifiTransport.udp,
         tlsSkipVerify: false,
         sipServerOverride: sipServerOverride,
+        epdgServerOverride: effectiveEpdg,
       );
       _ensureOperationActive(operationEpoch);
       onLog?.call(
@@ -667,6 +679,7 @@ class VowifiSmsService extends ChangeNotifier {
     required VowifiTransport transport,
     required bool tlsSkipVerify,
     String sipServerOverride = '',
+    String epdgServerOverride = '',
   }) async {
     final imei = imeiDigitsFromStoredBytes(await AppSettings().getImei());
     final imeisv = '${imei.substring(0, 14)}00';
@@ -676,6 +689,7 @@ class VowifiSmsService extends ChangeNotifier {
       tlsSkipVerify: tlsSkipVerify,
       sipServerOverride: sipServerOverride,
       deviceIdentity: imeisv,
+      epdgServerOverride: epdgServerOverride,
     );
   }
 
