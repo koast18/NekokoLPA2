@@ -9,6 +9,7 @@ import 'epdg_tunnel.dart';
 import 'ims_digest.dart';
 import 'models.dart';
 import 'sms_codec.dart';
+import 'voice_media.dart';
 
 const String _iphoneUserAgent = 'iPhone14,5 iOS/17.6 IMS/8.0';
 // Synthetic fallback using the app's default TAC; normal sessions pass the
@@ -75,6 +76,7 @@ class VowifiSmsClient {
   Completer<void>? _smsReportNotifier;
   final Queue<String> _recentIncomingKeys = Queue<String>();
   final Set<String> _recentIncomingKeySet = <String>{};
+  _CallDialog? _activeCall;
 
   DateTime? get registeredUntil => _registeredUntil;
   Duration? get registeredDuration => _registeredDuration;
@@ -84,6 +86,7 @@ class VowifiSmsClient {
   String get preferredIdentity => _preferredIdentityOverride.trim().isNotEmpty
       ? _preferredIdentityOverride.trim()
       : _publicIdentity.trim();
+  VowifiCallInfo? get activeCall => _activeCall?.toInfo();
 
   void setPreferredIdentity(String identity) {
     final trimmed = identity.trim();
@@ -181,6 +184,9 @@ class VowifiSmsClient {
   }
 
   Future<void> disconnect() async {
+    try {
+      await hangupOrRejectCall(reason: 'Disconnected', interrupted: true);
+    } catch (_) {}
     await _socketSubscription?.cancel();
     _socketSubscription = null;
     await _connection?.close();
@@ -608,6 +614,11 @@ class VowifiSmsClient {
 
   void _handleMessage(_SipMessage message) {
     if (message.isResponse) {
+      final dlg = _activeCall;
+      if (dlg != null && message.header('call-id') == dlg.callId) {
+        _handleCallResponse(dlg, message);
+        return;
+      }
       final pending = _pendingResponse;
       final request = _pendingRequest;
       if (pending != null &&
@@ -620,11 +631,30 @@ class VowifiSmsClient {
           _viaBranch(message) == _viaBranch(request) &&
           _viaBranch(request).isNotEmpty) {
         pending.complete(message);
+      } else {
+        _logResponse(message);
       }
       return;
     }
 
     switch (message.method) {
+      case 'INVITE':
+        _handleIncomingInvite(
+          message,
+          viaServerFlow: _activeInboundViaServerFlow,
+        );
+        break;
+      case 'ACK':
+      case 'PRACK':
+      case 'UPDATE':
+      case 'INFO':
+      case 'CANCEL':
+      case 'BYE':
+        _handleIncomingCallControl(
+          message,
+          viaServerFlow: _activeInboundViaServerFlow,
+        );
+        break;
       case 'MESSAGE':
         _log(
           'MESSAGE received content-type="${message.header('content-type')}" from="${message.header('from')}"',
@@ -1032,15 +1062,19 @@ class VowifiSmsClient {
     return '$tac-$snr-0';
   }
 
-  String _registerContact(_SipConnection endpoint, int port) {
+  String _sipInstanceUrn() {
     final configuredIdentity = config.deviceIdentity.trim();
     final deviceIdentity = configuredIdentity.isEmpty
         ? _defaultDeviceIdentity
         : configuredIdentity;
-    final instance = '<urn:gsma:imei:${_formatGsmaImeiUrn(deviceIdentity)}>';
+    return '<urn:gsma:imei:${_formatGsmaImeiUrn(deviceIdentity)}>';
+  }
+
+  String _registerContact(_SipConnection endpoint, int port) {
+    final instance = _sipInstanceUrn();
     final host = _sipUriHost(endpoint.localHost);
     final expires = _registrationExpires ?? config.registerExpires;
-    return '<sip:${_contactUser()}@$host:$port;transport=${endpoint.sipTransport.toLowerCase()}>;+g.3gpp.smsip;+sip.instance="$instance";expires=$expires';
+    return '<sip:${_contactUser()}@$host:$port;transport=${endpoint.sipTransport.toLowerCase()}>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";+g.3gpp.smsip;+sip.instance="$instance";expires=$expires';
   }
 
   String _firstNonEmpty(String a, String b) {
@@ -1539,16 +1573,878 @@ class VowifiSmsClient {
   String _smscPsiUri() {
     var smsc = config.smsc.trim().replaceFirst(RegExp(r'^(sip:|tel:)'), '');
     smsc = smsc.replaceFirst('+', '');
+    final domain = _imsRealmDomain();
+    if (smsc.isEmpty) {
+      return 'sip:$domain';
+    }
+    return 'sip:+$smsc@$domain;user=phone';
+  }
+
+  Future<void> placeCall(String to) async {
+    if (_state != VowifiSmsConnectionState.registered) {
+      throw StateError('Not registered');
+    }
+    final conn = _connection;
+    if (conn is! _TunnelSipConnection) {
+      throw UnsupportedError('Voice calls require ePDG tunnel transport');
+    }
+    final cleanDest = to.trim().replaceAll(RegExp(r'[\s()-]'), '');
+    if (cleanDest.isEmpty) {
+      throw ArgumentError('Call target is required');
+    }
+    if (_activeCall != null) {
+      throw StateError('Another call is already active');
+    }
+    await _ensureTransportReady();
+    final endpoint = _connection!;
+    final localRtpPort = conn.tunnel.allocateUdpPortPair();
+    final callId = 'call-${_randomToken(14)}@${endpoint.localHost}';
+    final localTag = _randomToken(10);
+    final branch = 'z9hG4bK${_randomToken(12)}';
+    final invCseq = _cseq++;
+    final localUri = _callLocalSipUri();
+    final targetUri = _callTargetUri(cleanDest);
+    final routeTransport = endpoint.sipTransport == 'TCP' ? ';transport=tcp' : '';
+    final pcscfRoute =
+        '<sip:${_sipUriHost(endpoint.remoteHost)}:${endpoint.remotePort}$routeTransport;lr>';
+    final initialRoutes = <String>[
+      pcscfRoute,
+      for (final r in _serviceRoutes)
+        if (r.toLowerCase() != pcscfRoute.toLowerCase()) r,
+    ];
+    final amrAvailable = VowifiCallMediaEngine.isAmrAvailable;
+    final media = VowifiCallMediaEngine(
+      tunnel: conn.tunnel,
+      localRtpPort: localRtpPort,
+      onLog: _log,
+      onStatsUpdated: _emitCallState,
+      onFirstRtpReceived: () {
+        final current = _activeCall;
+        if (current != null && current.callId == callId) {
+          current.earlyMedia = true;
+          _log('Early/downlink RTP audio stream started');
+          _emitCallState();
+        }
+      },
+    );
+    final dlg = _CallDialog(
+      callId: callId,
+      peer: cleanDest,
+      isOutgoing: true,
+      localTag: localTag,
+      localUri: localUri,
+      remoteUri: targetUri,
+      remoteTarget: targetUri,
+      routeSet: initialRoutes,
+      inviteCseq: invCseq,
+      inviteBranch: branch,
+      localRtpPort: localRtpPort,
+      state: VowifiCallState.dialing,
+      media: media,
+    );
+    dlg.inviteTimeoutTimer = Timer(const Duration(seconds: 90), () {
+      if (identical(_activeCall, dlg) &&
+          dlg.state != VowifiCallState.active) {
+        _log('Call INVITE timed out');
+        unawaited(hangupOrRejectCall(reason: 'INVITE timed out'));
+      }
+    });
+    _activeCall = dlg;
+    _emitCallState();
+
+    final offerSdp = SdpCodec.buildOffer(
+      endpoint.localHost,
+      localRtpPort,
+      amrSupported: amrAvailable,
+    );
+    final inviteBytes = _buildInviteRequest(dlg, offerSdp);
+    _log(
+      'CALL outgoing INVITE to=$cleanDest uri=$targetUri call-id=$callId rtp=$localRtpPort amr=$amrAvailable',
+    );
+    _logRequest('CALL INVITE send', inviteBytes);
+    _sendUntracked(Uint8List.fromList(inviteBytes));
+  }
+
+  Future<void> answerCall() async {
+    final dlg = _activeCall;
+    final conn = _connection;
+    if (dlg == null ||
+        dlg.isOutgoing ||
+        dlg.state != VowifiCallState.incoming ||
+        dlg.incomingInvite == null ||
+        conn is! _TunnelSipConnection) {
+      return;
+    }
+    dlg.decisionTimer?.cancel();
+    dlg.decisionTimer = null;
+    final amrAvailable = VowifiCallMediaEngine.isAmrAvailable;
+    final media = VowifiCallMediaEngine(
+      tunnel: conn.tunnel,
+      localRtpPort: dlg.localRtpPort,
+      onLog: _log,
+      onStatsUpdated: _emitCallState,
+      onFirstRtpReceived: () {
+        if (identical(_activeCall, dlg)) {
+          dlg.earlyMedia = true;
+          _emitCallState();
+        }
+      },
+    );
+    dlg.media = media;
+
+    final remoteOffer = dlg.parsedRemoteOffer;
+    final String answerSdp;
+    if (remoteOffer != null && remoteOffer.chosenCodec != null) {
+      final chosen = remoteOffer.chosenCodec!;
+      dlg.codec = chosen.type.displayName;
+      final mediaIp = InternetAddress.tryParse(remoteOffer.remoteIp) ??
+          InternetAddress.tryParse(conn.tunnel.pcscfHost)!;
+      await media.startOrUpdate(
+        remoteIp: mediaIp,
+        remotePort: remoteOffer.remotePort,
+        codec: chosen,
+        dtmfPayloadType: remoteOffer.dtmfPayloadType,
+      );
+      answerSdp = SdpCodec.buildAnswer(
+        conn.localHost,
+        dlg.localRtpPort,
+        remoteOffer,
+      );
+    } else {
+      answerSdp = SdpCodec.buildOffer(
+        conn.localHost,
+        dlg.localRtpPort,
+        amrSupported: amrAvailable,
+      );
+    }
+    dlg.lastAnswerSdp = answerSdp;
+    dlg.state = VowifiCallState.active;
+    dlg.startedAt = DateTime.now();
+    _log(
+      'CALL answer incoming 200 OK rtp=${dlg.localRtpPort} codec=${dlg.codec}',
+    );
+    _sendInviteResponse(
+      dlg.incomingInvite!,
+      200,
+      'OK',
+      localTag: dlg.localTag,
+      sdpBody: answerSdp,
+      viaServerFlow: dlg.incomingViaServerFlow,
+    );
+    _emitCallState();
+  }
+
+  Future<void> hangupOrRejectCall({
+    String reason = 'Call ended',
+    bool interrupted = false,
+  }) async {
+    final dlg = _activeCall;
+    if (dlg == null) {
+      return;
+    }
+    if (!dlg.isOutgoing && dlg.state == VowifiCallState.incoming) {
+      final inv = dlg.incomingInvite;
+      if (inv != null) {
+        _log('CALL reject incoming 603 Decline');
+        _sendInviteResponse(
+          inv,
+          603,
+          'Decline',
+          localTag: dlg.localTag,
+          viaServerFlow: dlg.incomingViaServerFlow,
+        );
+      }
+      _closeActiveCall(
+        reason: reason,
+        terminalState: interrupted ? 'interrupted' : 'rejected',
+      );
+      return;
+    }
+    if (dlg.isOutgoing &&
+        (dlg.state == VowifiCallState.dialing ||
+            dlg.state == VowifiCallState.ringing)) {
+      if (!dlg.cancelRequested) {
+        dlg.cancelRequested = true;
+        dlg.state = VowifiCallState.ending;
+        _emitCallState();
+        _log('CALL cancel outgoing CANCEL peer=${dlg.peer}');
+        _sendUntracked(Uint8List.fromList(_buildCancelRequest(dlg)));
+        if (interrupted) {
+          _closeActiveCall(reason: reason, terminalState: 'interrupted');
+          return;
+        }
+        Timer(const Duration(seconds: 2), () {
+          if (identical(_activeCall, dlg)) {
+            _closeActiveCall(reason: reason, terminalState: 'cancelled');
+          }
+        });
+      } else if (interrupted) {
+        _closeActiveCall(reason: reason, terminalState: 'interrupted');
+      }
+      return;
+    }
+    _log('CALL hangup BYE peer=${dlg.peer}');
+    _sendUntracked(
+      Uint8List.fromList(
+        _buildInDialogCallRequest(dlg, method: 'BYE', cseq: _cseq++),
+      ),
+    );
+    _closeActiveCall(
+      reason: reason,
+      terminalState: interrupted ? 'interrupted' : 'ended',
+    );
+  }
+
+  Future<void> sendDtmf(String digit) async {
+    await _activeCall?.media?.sendDtmf(digit);
+  }
+
+  void setCallMuted(bool muted) {
+    _activeCall?.media?.setMuted(muted);
+    _emitCallState();
+  }
+
+  void setCallSpeaker(bool enabled) {
+    _activeCall?.media?.setSpeaker(enabled);
+    _emitCallState();
+  }
+
+  void _emitCallState() {
+    _events.add(VowifiSmsEvent.call(_activeCall?.toInfo()));
+  }
+
+  void _closeActiveCall({
+    String? reason,
+    String? error,
+    String? terminalState,
+  }) {
+    final dlg = _activeCall;
+    final endedSnapshot = dlg?.toInfo();
+    _activeCall = null;
+    if (dlg != null) {
+      dlg.decisionTimer?.cancel();
+      dlg.inviteTimeoutTimer?.cancel();
+      dlg.media?.close();
+    }
+    _events.add(
+      VowifiSmsEvent.call(
+        null,
+        endedCall: endedSnapshot,
+        endedState: terminalState,
+        info: reason,
+        error: error,
+      ),
+    );
+  }
+
+  void _handleCallResponse(_CallDialog dlg, _SipMessage msg) {
+    final method = _cseqMethod(msg);
+    final code = msg.statusCode;
+    _log('CALL response ${msg.startLine} (cseq=${msg.header('cseq')})');
+    if (method != 'INVITE') {
+      return;
+    }
+    final toTag = _extractTag(msg.header('to'));
+    if (toTag.isNotEmpty) {
+      dlg.remoteTag = toTag;
+    }
+    final contactUri = _extractUri(msg.header('contact'));
+    if (contactUri.startsWith('sip:') || contactUri.startsWith('sips:')) {
+      dlg.remoteTarget = contactUri;
+    }
+    final rrHeaders = msg.headers['record-route'] ?? const <String>[];
+    if (rrHeaders.isNotEmpty) {
+      final routes = <String>[
+        for (final value in rrHeaders) ...splitSipHeaderValues(value),
+      ];
+      if (routes.isNotEmpty) {
+        dlg.routeSet = routes.reversed.toList(growable: false);
+      }
+    }
+    final contentType = msg.header('content-type').toLowerCase();
+    final sdpText = (msg.body.isNotEmpty && contentType.contains('sdp'))
+        ? utf8.decode(msg.body, allowMalformed: true)
+        : null;
+
+    if (code == 100) {
+      return;
+    }
+    if (code >= 180 && code <= 199) {
+      final rseq = msg.header('rseq').trim();
+      if (rseq.isNotEmpty) {
+        final key = '$rseq|${msg.header('cseq')}';
+        if (dlg.rseqPracked.add(key)) {
+          final rack = '$rseq ${dlg.inviteCseq} INVITE';
+          _log('CALL 100rel sending PRACK RAck=$rack');
+          _sendUntracked(
+            Uint8List.fromList(
+              _buildInDialogCallRequest(
+                dlg,
+                method: 'PRACK',
+                cseq: _cseq++,
+                extraHeaders: <List<String>>[
+                  ['RAck', rack],
+                ],
+              ),
+            ),
+          );
+        }
+      }
+      if (sdpText != null && !dlg.cancelRequested) {
+        unawaited(_startOrUpdateCallMedia(dlg, sdpText));
+      }
+      if (!dlg.cancelRequested && dlg.state == VowifiCallState.dialing) {
+        dlg.state = VowifiCallState.ringing;
+      }
+      _emitCallState();
+      return;
+    }
+    if (code >= 200 && code < 300) {
+      dlg.inviteTimeoutTimer?.cancel();
+      dlg.inviteTimeoutTimer = null;
+      _sendUntracked(
+        Uint8List.fromList(_buildCallAckRequest(dlg, sameBranchAsInvite: false)),
+      );
+      if (dlg.cancelRequested) {
+        _sendUntracked(
+          Uint8List.fromList(
+            _buildInDialogCallRequest(dlg, method: 'BYE', cseq: _cseq++),
+          ),
+        );
+        _closeActiveCall(reason: 'Call cancelled', terminalState: 'cancelled');
+        return;
+      }
+      if (sdpText != null) {
+        unawaited(_startOrUpdateCallMedia(dlg, sdpText));
+      }
+      dlg.state = VowifiCallState.active;
+      dlg.startedAt ??= DateTime.now();
+      _emitCallState();
+      return;
+    }
+    if (code >= 300) {
+      _sendUntracked(
+        Uint8List.fromList(_buildCallAckRequest(dlg, sameBranchAsInvite: true)),
+      );
+      final sipReason = msg.startLine.replaceFirst('SIP/2.0 ', '').trim();
+      final q850 = msg.header('reason');
+      final warning = msg.header('warning');
+      final fullReason = [
+        sipReason,
+        if (q850.isNotEmpty) '($q850)',
+        if (warning.isNotEmpty) '[$warning]',
+      ].join(' ');
+      _log('CALL failed/rejected: $fullReason');
+      final isCancelled = dlg.cancelRequested || code == 487;
+      final isBusy = !isCancelled && code == 486;
+      final isRejected = !isCancelled && (code == 600 || code == 603);
+      _closeActiveCall(
+        reason: isCancelled ? 'Call cancelled' : fullReason,
+        error: (isCancelled || isBusy || isRejected) ? null : fullReason,
+        terminalState: isCancelled
+            ? 'cancelled'
+            : isBusy
+            ? 'busy'
+            : isRejected
+            ? 'rejected'
+            : 'failed',
+      );
+    }
+  }
+
+  Future<void> _startOrUpdateCallMedia(_CallDialog dlg, String sdpText) async {
+    final parsed = SdpCodec.parseRemoteSdp(
+      sdpText,
+      amrSupported: VowifiCallMediaEngine.isAmrAvailable,
+    );
+    if (parsed == null || parsed.chosenCodec == null) {
+      _log('CALL SDP contains no supported codec: $sdpText');
+      return;
+    }
+    final ip = await _resolveSdpMediaIp(parsed.remoteIp);
+    if (ip == null || !identical(_activeCall, dlg)) {
+      return;
+    }
+    dlg.codec = parsed.chosenCodec!.type.displayName;
+    await dlg.media?.startOrUpdate(
+      remoteIp: ip,
+      remotePort: parsed.remotePort,
+      codec: parsed.chosenCodec!,
+      dtmfPayloadType: parsed.dtmfPayloadType,
+    );
+    _emitCallState();
+  }
+
+  Future<InternetAddress?> _resolveSdpMediaIp(String host) async {
+    final parsed = InternetAddress.tryParse(host);
+    if (parsed != null) {
+      return parsed;
+    }
+    try {
+      final list = await InternetAddress.lookup(host);
+      if (list.isNotEmpty) {
+        return list.first;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  void _handleIncomingInvite(
+    _SipMessage msg, {
+    required bool viaServerFlow,
+  }) {
+    final callId = msg.header('call-id');
+    final invCseq = _cseqNumber(msg);
+    final existing = _activeCall;
+    if (existing != null) {
+      final sameTxn =
+          callId.isNotEmpty &&
+          callId == existing.callId &&
+          invCseq == existing.inviteCseq;
+      if (sameTxn) {
+        if (existing.lastAnswerSdp != null) {
+          _sendInviteResponse(
+            msg,
+            200,
+            'OK',
+            localTag: existing.localTag,
+            sdpBody: existing.lastAnswerSdp,
+            viaServerFlow: viaServerFlow,
+          );
+        } else if (existing.state == VowifiCallState.incoming) {
+          _sendInviteResponse(
+            msg,
+            180,
+            'Ringing',
+            localTag: existing.localTag,
+            viaServerFlow: viaServerFlow,
+          );
+        }
+        return;
+      }
+      _log('CALL incoming rejected 486 Busy Here');
+      _sendInviteResponse(
+        msg,
+        486,
+        'Busy Here',
+        localTag: _randomToken(8),
+        viaServerFlow: viaServerFlow,
+      );
+      return;
+    }
+
+    final conn = _connection;
+    if (conn is! _TunnelSipConnection) {
+      _sendResponse(msg, 488, 'Not Acceptable Here');
+      return;
+    }
+
+    final amrAvailable = VowifiCallMediaEngine.isAmrAvailable;
+    final parsedOffer = msg.body.isNotEmpty
+        ? SdpCodec.parseRemoteSdp(
+            utf8.decode(msg.body, allowMalformed: true),
+            amrSupported: amrAvailable,
+          )
+        : null;
+    if (msg.body.isNotEmpty &&
+        (parsedOffer == null || parsedOffer.chosenCodec == null)) {
+      _log('CALL incoming SDP rejected 488');
+      _sendResponse(msg, 488, 'Not Acceptable Here');
+      return;
+    }
+
+    final localTag = _randomToken(10);
+    _sendInviteResponse(
+      msg,
+      100,
+      'Trying',
+      localTag: localTag,
+      viaServerFlow: viaServerFlow,
+    );
+
+    final fromHdr = msg.header('from');
+    final paiHdr = msg.header('p-asserted-identity');
+    final peerDisplay = _extractCallerDisplay(paiHdr.isNotEmpty ? paiHdr : fromHdr);
+    final remoteTag = _extractTag(fromHdr);
+    final remoteUri = _extractUri(fromHdr);
+    final contactUri = _extractUri(msg.header('contact'));
+    final remoteTarget = contactUri.isNotEmpty ? contactUri : remoteUri;
+    final rrHeaders = msg.headers['record-route'] ?? const <String>[];
+    final routeTransport = conn.sipTransport == 'TCP' ? ';transport=tcp' : '';
+    final routes = <String>[
+      for (final value in rrHeaders) ...splitSipHeaderValues(value),
+    ];
+    final effectiveRoutes = routes.isNotEmpty
+        ? routes
+        : <String>[
+            '<sip:${_sipUriHost(conn.remoteHost)}:${conn.remotePort}$routeTransport;lr>',
+          ];
+
+    final dlg = _CallDialog(
+      callId: callId.isNotEmpty ? callId : _randomToken(16),
+      peer: peerDisplay,
+      isOutgoing: false,
+      localTag: localTag,
+      remoteTag: remoteTag,
+      localUri: _callLocalSipUri(),
+      remoteUri: remoteUri,
+      remoteTarget: remoteTarget,
+      routeSet: effectiveRoutes,
+      inviteCseq: invCseq,
+      inviteBranch: '',
+      localRtpPort: conn.tunnel.allocateUdpPortPair(),
+      state: VowifiCallState.incoming,
+      codec: parsedOffer?.chosenCodec?.type.displayName ?? '',
+      incomingInvite: msg,
+      incomingViaServerFlow: viaServerFlow,
+      parsedRemoteOffer: parsedOffer,
+    );
+    dlg.decisionTimer = Timer(const Duration(seconds: 90), () {
+      if (identical(_activeCall, dlg) && dlg.state == VowifiCallState.incoming) {
+        _sendInviteResponse(
+          msg,
+          408,
+          'Request Timeout',
+          localTag: dlg.localTag,
+          viaServerFlow: dlg.incomingViaServerFlow,
+        );
+        _closeActiveCall(reason: 'Missed call', terminalState: 'ended');
+      }
+    });
+    _activeCall = dlg;
+    final require100Rel = msg.header('require').toLowerCase().contains('100rel');
+    _sendInviteResponse(
+      msg,
+      180,
+      'Ringing',
+      localTag: localTag,
+      extraHeaders: require100Rel
+          ? const <List<String>>[
+              ['Require', '100rel'],
+              ['RSeq', '1'],
+            ]
+          : const <List<String>>[],
+      viaServerFlow: viaServerFlow,
+    );
+    _log('CALL incoming ringing from=$peerDisplay codec=${dlg.codec}');
+    _emitCallState();
+  }
+
+  void _handleIncomingCallControl(
+    _SipMessage msg, {
+    required bool viaServerFlow,
+  }) {
+    final method = msg.method.toUpperCase();
+    final callId = msg.header('call-id');
+    final dlg = _activeCall;
+    switch (method) {
+      case 'ACK':
+        if (dlg != null && dlg.callId == callId) {
+          dlg.state = VowifiCallState.active;
+          dlg.startedAt ??= DateTime.now();
+          _emitCallState();
+        }
+        break;
+      case 'PRACK':
+      case 'INFO':
+        _sendResponse(msg, 200, 'OK');
+        break;
+      case 'UPDATE':
+        if (dlg != null &&
+            dlg.callId == callId &&
+            msg.body.isNotEmpty &&
+            dlg.lastAnswerSdp != null) {
+          _sendInviteResponse(
+            msg,
+            200,
+            'OK',
+            localTag: dlg.localTag,
+            sdpBody: dlg.lastAnswerSdp,
+            viaServerFlow: viaServerFlow,
+          );
+        } else {
+          _sendResponse(msg, 200, 'OK');
+        }
+        break;
+      case 'CANCEL':
+        _sendResponse(msg, 200, 'OK');
+        if (dlg != null && dlg.callId == callId) {
+          final inv = dlg.incomingInvite;
+          if (inv != null) {
+            _sendInviteResponse(
+              inv,
+              487,
+              'Request Terminated',
+              localTag: dlg.localTag,
+              viaServerFlow: dlg.incomingViaServerFlow,
+            );
+          }
+          _closeActiveCall(
+            reason: 'Caller cancelled',
+            terminalState: 'cancelled',
+          );
+        }
+        break;
+      case 'BYE':
+        if (dlg == null || dlg.callId != callId) {
+          _sendResponse(msg, 481, 'Call/Transaction Does Not Exist');
+          return;
+        }
+        _sendResponse(msg, 200, 'OK');
+        _closeActiveCall(reason: 'Remote hangup', terminalState: 'ended');
+        break;
+    }
+  }
+
+  List<int> _buildInviteRequest(_CallDialog dlg, String sdp) {
+    final endpoint = _connection!;
+    final viaTransport = endpoint.sipTransport;
+    final routeTransport = viaTransport == 'TCP' ? ';transport=tcp' : '';
+    final contactPort =
+        (_useSecAgree && _secPortS > 0) ? _secPortS : endpoint.localPort;
+    final sentBy = _sipHostPort(endpoint.localHost, endpoint.localPort);
+    final contactHost = _sipUriHost(endpoint.localHost);
+    final instance = _sipInstanceUrn();
+    final headers = <List<String>>[
+      ['Via', 'SIP/2.0/$viaTransport $sentBy;branch=${dlg.inviteBranch};rport'],
+      ['Max-Forwards', '70'],
+      for (final route in dlg.routeSet) ['Route', route],
+      ['From', '<${dlg.localUri}>;tag=${dlg.localTag}'],
+      ['To', '<${dlg.remoteUri}>'],
+      ['Call-ID', dlg.callId],
+      ['CSeq', '${dlg.inviteCseq} INVITE'],
+      [
+        'Contact',
+        '<sip:${_contactUser()}@$contactHost:$contactPort${viaTransport == 'TCP' ? ';transport=tcp' : ''}>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";+sip.instance="$instance"',
+      ],
+      ['P-Preferred-Identity', '<${dlg.localUri}>'],
+      ['P-Preferred-Service', 'urn:urn-7:3gpp-service.ims.icsi.mmtel'],
+      ['P-Early-Media', 'supported'],
+      [
+        'Accept-Contact',
+        '*;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"',
+      ],
+      ['Allow', 'INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, NOTIFY, OPTIONS'],
+      [
+        'Supported',
+        _useSecAgree ? '100rel, timer, sec-agree' : '100rel, timer',
+      ],
+      if (_useSecAgree && _securityVerify.isNotEmpty) ...<List<String>>[
+        ['Require', 'sec-agree'],
+        ['Proxy-Require', 'sec-agree'],
+        ['Security-Verify', _securityVerify],
+      ],
+      ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=000000000000'],
+      ['User-Agent', _iphoneUserAgent],
+      ['Content-Type', 'application/sdp'],
+    ];
+    if (dlg.routeSet.isEmpty && endpoint is _TunnelSipConnection) {
+      headers.insert(2, [
+        'Route',
+        '<sip:${_sipUriHost(endpoint.remoteHost)}:${endpoint.remotePort}$routeTransport;lr>',
+      ]);
+    }
+    return _buildRequest(
+      'INVITE ${dlg.remoteTarget} SIP/2.0',
+      headers,
+      utf8.encode(sdp),
+    );
+  }
+
+  List<int> _buildCallAckRequest(
+    _CallDialog dlg, {
+    required bool sameBranchAsInvite,
+  }) {
+    final endpoint = _connection!;
+    final viaTransport = endpoint.sipTransport;
+    final sentBy = _sipHostPort(endpoint.localHost, endpoint.localPort);
+    final branch = sameBranchAsInvite
+        ? dlg.inviteBranch
+        : 'z9hG4bK${_randomToken(12)}';
+    final to = dlg.remoteTag.isNotEmpty
+        ? '<${dlg.remoteUri}>;tag=${dlg.remoteTag}'
+        : '<${dlg.remoteUri}>';
+    final headers = <List<String>>[
+      ['Via', 'SIP/2.0/$viaTransport $sentBy;branch=$branch;rport'],
+      ['Max-Forwards', '70'],
+      for (final route in dlg.routeSet) ['Route', route],
+      ['From', '<${dlg.localUri}>;tag=${dlg.localTag}'],
+      ['To', to],
+      ['Call-ID', dlg.callId],
+      ['CSeq', '${dlg.inviteCseq} ACK'],
+      if (_useSecAgree && _securityVerify.isNotEmpty)
+        ['Security-Verify', _securityVerify],
+    ];
+    return _buildRequest('ACK ${dlg.remoteTarget} SIP/2.0', headers, const []);
+  }
+
+  List<int> _buildCancelRequest(_CallDialog dlg) {
+    final endpoint = _connection!;
+    final viaTransport = endpoint.sipTransport;
+    final routeTransport = viaTransport == 'TCP' ? ';transport=tcp' : '';
+    final sentBy = _sipHostPort(endpoint.localHost, endpoint.localPort);
+    final pcscfRoute =
+        '<sip:${_sipUriHost(endpoint.remoteHost)}:${endpoint.remotePort}$routeTransport;lr>';
+    final headers = <List<String>>[
+      ['Via', 'SIP/2.0/$viaTransport $sentBy;branch=${dlg.inviteBranch};rport'],
+      ['Max-Forwards', '70'],
+      ['Route', pcscfRoute],
+      for (final route in _serviceRoutes)
+        if (route.toLowerCase() != pcscfRoute.toLowerCase()) ['Route', route],
+      ['From', '<${dlg.localUri}>;tag=${dlg.localTag}'],
+      ['To', '<${dlg.remoteUri}>'],
+      ['Call-ID', dlg.callId],
+      ['CSeq', '${dlg.inviteCseq} CANCEL'],
+      if (_useSecAgree && _securityVerify.isNotEmpty)
+        ['Security-Verify', _securityVerify],
+    ];
+    return _buildRequest('CANCEL ${dlg.remoteUri} SIP/2.0', headers, const []);
+  }
+
+  List<int> _buildInDialogCallRequest(
+    _CallDialog dlg, {
+    required String method,
+    required int cseq,
+    List<List<String>> extraHeaders = const <List<String>>[],
+  }) {
+    final endpoint = _connection!;
+    final viaTransport = endpoint.sipTransport;
+    final sentBy = _sipHostPort(endpoint.localHost, endpoint.localPort);
+    final branch = 'z9hG4bK${_randomToken(12)}';
+    final to = dlg.remoteTag.isNotEmpty
+        ? '<${dlg.remoteUri}>;tag=${dlg.remoteTag}'
+        : '<${dlg.remoteUri}>';
+    final headers = <List<String>>[
+      ['Via', 'SIP/2.0/$viaTransport $sentBy;branch=$branch;rport'],
+      ['Max-Forwards', '70'],
+      for (final route in dlg.routeSet) ['Route', route],
+      ['From', '<${dlg.localUri}>;tag=${dlg.localTag}'],
+      ['To', to],
+      ['Call-ID', dlg.callId],
+      ['CSeq', '$cseq $method'],
+      if (_useSecAgree && _securityVerify.isNotEmpty) ...<List<String>>[
+        ['Require', 'sec-agree'],
+        ['Proxy-Require', 'sec-agree'],
+        ['Security-Verify', _securityVerify],
+      ],
+      ['P-Access-Network-Info', 'IEEE-802.11;i-wlan-node-id=000000000000'],
+      ...extraHeaders,
+    ];
+    return _buildRequest('$method ${dlg.remoteTarget} SIP/2.0', headers, const []);
+  }
+
+  void _sendInviteResponse(
+    _SipMessage req,
+    int code,
+    String reason, {
+    required String localTag,
+    String? sdpBody,
+    List<List<String>> extraHeaders = const <List<String>>[],
+    bool viaServerFlow = false,
+  }) {
+    final endpoint = _connection;
+    if (endpoint == null) {
+      return;
+    }
+    final viaTransport = endpoint.sipTransport;
+    final contactPort =
+        (_useSecAgree && _secPortS > 0) ? _secPortS : endpoint.localPort;
+    final contactHost = _sipUriHost(endpoint.localHost);
+    final transportParam = viaTransport == 'TCP' ? ';transport=tcp' : '';
+    final toRaw = req.header('to');
+    final to = (code == 100 || toRaw.contains(';tag='))
+        ? toRaw
+        : '$toRaw;tag=$localTag';
+    final bodyBytes = sdpBody != null ? utf8.encode(sdpBody) : const <int>[];
+    final headers = <List<String>>[
+      for (final via in req.headers['via'] ?? const <String>[]) ['Via', via],
+      for (final rr in req.headers['record-route'] ?? const <String>[])
+        ['Record-Route', rr],
+      ['From', req.header('from')],
+      ['To', to],
+      ['Call-ID', req.header('call-id')],
+      ['CSeq', req.header('cseq')],
+      [
+        'Contact',
+        '<sip:${_contactUser()}@$contactHost:$contactPort$transportParam>;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";+sip.instance="${_sipInstanceUrn()}"',
+      ],
+      ['Allow', 'INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, NOTIFY, OPTIONS'],
+      ...extraHeaders,
+      if (bodyBytes.isNotEmpty) ['Content-Type', 'application/sdp'],
+    ];
+    final pkt = _buildRequest('SIP/2.0 $code $reason', headers, bodyBytes);
+    _sendUntracked(Uint8List.fromList(pkt), viaServerFlow: viaServerFlow);
+  }
+
+  String _callLocalSipUri() {
+    for (final id in _associatedIdentities) {
+      if (id.toLowerCase().startsWith('sip:+')) {
+        return id;
+      }
+    }
+    for (final id in _associatedIdentities) {
+      if (id.toLowerCase().startsWith('sip:')) {
+        return id;
+      }
+    }
+    return _identityUri();
+  }
+
+  String _callTargetUri(String destNumber) {
+    final cleanDest = destNumber.trim().replaceAll(RegExp(r'[\s()-]'), '');
+    final domain = _imsRealmDomain();
+    final lower = cleanDest.toLowerCase();
+    if (lower.startsWith('sip:') || lower.startsWith('tel:')) {
+      return cleanDest;
+    }
+    if (cleanDest.startsWith('+')) {
+      return 'sip:$cleanDest@$domain;user=phone';
+    }
+    return 'sip:$cleanDest;phone-context=$domain@$domain;user=phone';
+  }
+
+  String _imsRealmDomain() {
     var domain = config.requestRealm;
     final privateIdentity = config.privateIdentity.trim();
     final at = privateIdentity.indexOf('@');
     if (at > 0 && at + 1 < privateIdentity.length) {
       domain = privateIdentity.substring(at + 1).trim();
     }
-    if (smsc.isEmpty) {
-      return 'sip:$domain';
+    return domain;
+  }
+
+  static String _cseqMethod(_SipMessage message) {
+    final parts = message.header('cseq').trim().split(RegExp(r'\s+'));
+    return parts.length > 1 ? parts[1].toUpperCase() : '';
+  }
+
+  static int _cseqNumber(_SipMessage message) {
+    final parts = message.header('cseq').trim().split(RegExp(r'\s+'));
+    return parts.isNotEmpty ? (int.tryParse(parts.first) ?? 0) : 0;
+  }
+
+  static String _extractTag(String header) =>
+      RegExp(r';\s*tag=([^;\s,]+)', caseSensitive: false)
+          .firstMatch(header)
+          ?.group(1) ??
+      '';
+
+  static String _extractCallerDisplay(String hdr) {
+    final uri = _extractUri(hdr);
+    var cleaned = uri.replaceFirst(
+      RegExp(r'^(sip:|sips:|tel:)', caseSensitive: false),
+      '',
+    );
+    final at = cleaned.indexOf('@');
+    if (at >= 0) {
+      cleaned = cleaned.substring(0, at);
     }
-    return 'sip:+$smsc@$domain;user=phone';
+    final semi = cleaned.indexOf(';');
+    if (semi >= 0) {
+      cleaned = cleaned.substring(0, semi);
+    }
+    cleaned = cleaned.trim();
+    return cleaned.isNotEmpty ? cleaned : hdr.trim();
   }
 
   String _sipHostPort(String host, int port) {
@@ -1634,6 +2530,71 @@ class VowifiSmsClient {
       }
     }
   }
+}
+
+class _CallDialog {
+  _CallDialog({
+    required this.callId,
+    required this.peer,
+    required this.isOutgoing,
+    required this.localTag,
+    this.remoteTag = '',
+    required this.localUri,
+    required this.remoteUri,
+    required this.remoteTarget,
+    required this.routeSet,
+    required this.inviteCseq,
+    required this.inviteBranch,
+    required this.localRtpPort,
+    required this.state,
+    this.codec = '',
+    this.media,
+    this.incomingInvite,
+    this.incomingViaServerFlow = false,
+    this.parsedRemoteOffer,
+  });
+
+  final String callId;
+  final String peer;
+  final bool isOutgoing;
+  final String localTag;
+  String remoteTag;
+  final String localUri;
+  final String remoteUri;
+  String remoteTarget;
+  List<String> routeSet;
+  final int inviteCseq;
+  final String inviteBranch;
+  final int localRtpPort;
+  VowifiCallState state;
+  String codec;
+  DateTime? startedAt;
+  bool earlyMedia = false;
+  VowifiCallMediaEngine? media;
+  _SipMessage? incomingInvite;
+  bool incomingViaServerFlow;
+  ParsedRemoteSdp? parsedRemoteOffer;
+  String? lastAnswerSdp;
+  bool cancelRequested = false;
+  final Set<String> rseqPracked = <String>{};
+  Timer? decisionTimer;
+  Timer? inviteTimeoutTimer;
+
+  VowifiCallInfo toInfo() => VowifiCallInfo(
+    callId: callId,
+    peer: peer,
+    isOutgoing: isOutgoing,
+    state: state,
+    codec: codec,
+    startedAt: startedAt,
+    earlyMedia: earlyMedia,
+    muted: media?.isMuted ?? false,
+    speaker: media?.isSpeakerOn ?? false,
+    rtpTx: media?.rtpTxCount ?? 0,
+    rtpRx: media?.rtpRxCount ?? 0,
+    audioRxFrames: media?.audioRxFrames ?? 0,
+    audioMaxPeak: media?.audioMaxPeak ?? 0,
+  );
 }
 
 class _Endpoint {

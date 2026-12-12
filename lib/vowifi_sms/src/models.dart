@@ -5,6 +5,8 @@ enum VowifiTransport { udp, tcp, tls }
 
 enum VowifiSmsDirection { inbound, outbound, system }
 
+enum VowifiCallState { idle, dialing, ringing, incoming, active, ending }
+
 enum VowifiSmsConnectionState {
   disconnected,
   connecting,
@@ -243,11 +245,60 @@ class VowifiAkaResponse {
   final List<int> auts;
 }
 
+class VowifiCallInfo {
+  const VowifiCallInfo({
+    required this.callId,
+    required this.peer,
+    required this.isOutgoing,
+    required this.state,
+    this.codec = '',
+    this.startedAt,
+    this.lastError = '',
+    this.earlyMedia = false,
+    this.muted = false,
+    this.speaker = false,
+    this.rtpTx = 0,
+    this.rtpRx = 0,
+    this.audioRxFrames = 0,
+    this.audioMaxPeak = 0,
+  });
+
+  final String callId;
+  final String peer;
+  final bool isOutgoing;
+  final VowifiCallState state;
+  final String codec;
+  final DateTime? startedAt;
+  final String lastError;
+  final bool earlyMedia;
+  final bool muted;
+  final bool speaker;
+  final int rtpTx;
+  final int rtpRx;
+  final int audioRxFrames;
+  final int audioMaxPeak;
+
+  bool get isActiveOrRinging => state != VowifiCallState.idle;
+}
+
 class VowifiSmsEvent {
-  const VowifiSmsEvent._({this.state, this.message, this.info, this.error});
+  const VowifiSmsEvent._({
+    this.state,
+    this.message,
+    this.call,
+    this.callCleared = false,
+    this.endedCall,
+    this.endedState,
+    this.info,
+    this.error,
+  });
 
   final VowifiSmsConnectionState? state;
   final VowifiSmsMessage? message;
+  final VowifiCallInfo? call;
+  final bool callCleared;
+  final VowifiCallInfo? endedCall;
+  final String? endedState;
   final String? info;
   final String? error;
 
@@ -261,6 +312,23 @@ class VowifiSmsEvent {
 
   factory VowifiSmsEvent.message(VowifiSmsMessage message) {
     return VowifiSmsEvent._(message: message);
+  }
+
+  factory VowifiSmsEvent.call(
+    VowifiCallInfo? call, {
+    VowifiCallInfo? endedCall,
+    String? endedState,
+    String? info,
+    String? error,
+  }) {
+    return VowifiSmsEvent._(
+      call: call,
+      callCleared: call == null,
+      endedCall: endedCall,
+      endedState: endedState,
+      info: info,
+      error: error,
+    );
   }
 
   factory VowifiSmsEvent.info(String info) {
